@@ -14,6 +14,8 @@ from photocull.core.frames import Frame
 from photocull.metadata.ratings import read_rating, write_rating
 from photocull.ui.main_window import MainWindow
 
+NL = "\n"
+
 
 @pytest.fixture(scope="module")
 def app():
@@ -41,20 +43,45 @@ def test_open_folder_show_and_rate(app, tmp_path):
     assert model.rowCount() == 2
     wait_until(lambda: len(model.ratings) == 2 and len(model.thumbs) == 2)
     assert "JPG+NEF" in model.data(model.index(0))
-    assert "★★☆☆☆" in model.data(model.index(1))
+    assert model.data(model.index(0)).endswith(NL)  # unrated: no stars at all, not five grey ones
+    assert model.data(model.index(1)).endswith(NL + "★★")
     wait_until(lambda: window.view._image is not None)
 
     QTest.keyClick(window, Qt.Key.Key_4)  # frame 1 is current after opening
 
     assert read_rating(Frame("DSC_0001", jpeg=first)).rating == 4
     assert (tmp_path / "DSC_0001.xmp").exists()
-    assert "★★★★☆" in model.data(model.index(0))
+    assert model.data(model.index(0)).endswith(NL + "★★★★")
+    assert window.viewer.rating_bar.rating == 4
+
+    QTest.keyClick(window, Qt.Key.Key_0)  # 0 clears
+    assert read_rating(Frame("DSC_0001", jpeg=first)).rating == 0
 
     window.grid.setCurrentIndex(model.index(1))
-    window.star_buttons[5].click()
+    bar = window.viewer.rating_bar
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=bar._star_rect(5).center().toPoint())
     assert read_rating(Frame("DSC_0002", jpeg=second)).rating == 5
+    assert window.grid.currentIndex().row() == 1  # auto-advance is off by default
     window.close()
     model.pool.waitForDone()
+
+
+def test_auto_advance_moves_to_next_frame(app, tmp_path):
+    for n in range(3):
+        make_jpeg(tmp_path / f"DSC_000{n}.JPG")
+    window = MainWindow()
+    window.show()
+    window.open_folder(tmp_path)
+    wait_until(lambda: len(window.model.ratings) == 3)
+    window.viewer.auto_advance.setChecked(True)
+    QTest.keyClick(window, Qt.Key.Key_3)
+    assert window.grid.currentIndex().row() == 1
+    QTest.keyClick(window, Qt.Key.Key_5)
+    QTest.keyClick(window, Qt.Key.Key_1)  # last frame: rated, stays put
+    assert window.grid.currentIndex().row() == 2
+    assert [window.model.rating(r) for r in range(3)] == [3, 5, 1]
+    window.close()
+    window.model.pool.waitForDone()
 
 
 def test_theme_stylesheet_is_accepted(app):

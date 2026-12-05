@@ -29,6 +29,12 @@ TEXT_ON_ACCENT = "#ffffff"
 ACCENT = "#1f62d6"
 ACCENT_HOVER = "#2a70e8"
 
+# Star ratings: a second cue next to the star count (the count stays the main one, so the
+# red-green ramp does not exclude colour-blind users). 5 = green (keep) ... 1 = red.
+RATING_COLOURS = {1: "#d9534f", 2: "#e8833a", 3: "#e3c23a", 4: "#9bc53d", 5: "#4caf50"}
+STAR_EMPTY = "#5c5c5c"  # unfilled stars in the rating bar
+STAR_HOVER = "#b4b4b4"  # stars the pointer would set
+
 RADIUS = 6  # controls and thumbnail tiles
 RADIUS_LARGE = 8  # panels
 SPACE = 8
