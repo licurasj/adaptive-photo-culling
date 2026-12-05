@@ -5,6 +5,7 @@ MainWindow only arranges them, so other layouts can rearrange the same panes.
 """
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -36,6 +37,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QComboBox,
     QFileDialog,
     QGridLayout,
     QLabel,
@@ -46,12 +48,14 @@ from PySide6.QtWidgets import (
     QSplitter,
     QStyle,
     QStyledItemDelegate,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from photocull.core.frames import Frame, scan_folder
 from photocull.imaging.preview import PreviewError, raw_preview
+from photocull.metadata.exif import capture_time
 from photocull.metadata.ratings import RatingInfo, read_rating, write_rating
 from photocull.ui import theme
 
@@ -110,22 +114,22 @@ def load_image(frame: Frame, max_size: int) -> QImage:
 
 
 class _Signals(QObject):
-    image_ready = Signal(int, int, QImage)  # generation, row, image
-    image_failed = Signal(int, int, str)
-    ratings_ready = Signal(int, list)  # generation, [(row, RatingInfo)]
+    image_ready = Signal(int, str, QImage)  # generation, frame stem, image
+    image_failed = Signal(int, str, str)
+    ratings_ready = Signal(int, list)  # generation, [(stem, RatingInfo)]
 
 
 class _ImageJob(QRunnable):
-    def __init__(self, signals, generation, row, frame, max_size):
+    def __init__(self, signals, generation, frame, max_size):
         super().__init__()
-        self.args = (signals, generation, row, frame, max_size)
+        self.args = (signals, generation, frame, max_size)
 
     def run(self):
-        signals, generation, row, frame, max_size = self.args
+        signals, generation, frame, max_size = self.args
         try:
-            signals.image_ready.emit(generation, row, load_image(frame, max_size))
+            signals.image_ready.emit(generation, frame.stem, load_image(frame, max_size))
         except Exception as exc:  # shown in the UI; one bad file must not stop the rest
-            signals.image_failed.emit(generation, row, str(exc))
+            signals.image_failed.emit(generation, frame.stem, str(exc))
 
 
 class _RatingsJob(QRunnable):
@@ -136,21 +140,29 @@ class _RatingsJob(QRunnable):
     def run(self):
         signals, generation, frames = self.args
         batch = []
-        for row, frame in enumerate(frames):
-            batch.append((row, read_rating(frame)))
+        for frame in frames:
+            batch.append((frame.stem, read_rating(frame)))
             if len(batch) >= 50:
                 signals.ratings_ready.emit(generation, batch)
                 batch = []
         signals.ratings_ready.emit(generation, batch)
 
 
+SORT_KEYS = ("name", "date", "rating")
+
+
 class FrameModel(QAbstractListModel):
+    """The frames of one folder. Ratings and thumbnails are kept per frame (by stem), so
+    sorting only reorders `frames`."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.frames: list[Frame] = []
-        self.ratings: dict[int, RatingInfo] = {}
-        self.thumbs: dict[int, QPixmap] = {}
-        self._requested: set[int] = set()
+        self.ratings: dict[str, RatingInfo] = {}
+        self.thumbs: dict[str, QPixmap] = {}
+        self._requested: set[str] = set()
+        self._rated_here: set[str] = set()  # rated in the app since the folder was opened
+        self._times: dict[str, datetime] = {}
         self.generation = 0
         self.pool = QThreadPool(self)
         self.signals = _Signals(self)
@@ -167,19 +179,63 @@ class FrameModel(QAbstractListModel):
         self.ratings.clear()
         self.thumbs.clear()
         self._requested.clear()
+        self._rated_here.clear()
+        self._times.clear()
         self.endResetModel()
         self.pool.start(_RatingsJob(self.signals, self.generation, list(self.frames)))
 
     def rowCount(self, parent=QModelIndex()) -> int:
         return 0 if parent.isValid() else len(self.frames)
 
+    def row_of(self, stem: str) -> int | None:
+        for row, frame in enumerate(self.frames):
+            if frame.stem == stem:
+                return row
+        return None
+
     def rating(self, row: int) -> int:
-        info = self.ratings.get(row)
+        info = self.ratings.get(self.frames[row].stem)
         return info.rating if info else 0
 
     def consistent(self, row: int) -> bool:
-        info = self.ratings.get(row)
+        info = self.ratings.get(self.frames[row].stem)
         return info is None or info.consistent
+
+    def capture_time(self, frame: Frame) -> datetime:
+        """EXIF capture time; the file's modified time when there is none. Read once per frame."""
+        if frame.stem not in self._times:
+            when = None
+            for path in frame.files:
+                when = capture_time(path)
+                if when is not None:
+                    break
+            if when is None:
+                when = datetime.fromtimestamp(frame.files[0].stat().st_mtime)
+            self._times[frame.stem] = when
+        return self._times[frame.stem]
+
+    def sort_frames(self, key: str, descending: bool = False) -> None:
+        """Reorder the frames by name, capture date or rating. Ties keep name order."""
+        by_name = sorted(self.frames, key=lambda f: f.stem.casefold())
+        if key == "name":
+            ordered = by_name[::-1] if descending else by_name
+        elif key == "date":
+            ordered = sorted(by_name, key=self.capture_time, reverse=descending)
+        elif key == "rating":
+            info = self.ratings.get
+            ordered = sorted(
+                by_name, key=lambda f: info(f.stem).rating if info(f.stem) else 0, reverse=descending
+            )
+        else:
+            raise ValueError(f"unknown sort key: {key}")
+        self.layoutAboutToBeChanged.emit()
+        old = {frame.stem: row for row, frame in enumerate(self.frames)}
+        new = {frame.stem: row for row, frame in enumerate(ordered)}
+        self.frames = ordered
+        moved_from = [self.index(old[stem]) for stem in old]
+        moved_to = [self.index(new[stem]) for stem in old]
+        self.changePersistentIndexList(moved_from, moved_to)
+        self.layoutChanged.emit()
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         row = index.row()
@@ -188,12 +244,12 @@ class FrameModel(QAbstractListModel):
             mark = "" if self.consistent(row) else " ≠"
             return f"{frame.stem}\n{frame.formats}{mark}\n{stars_text(self.rating(row))}"
         if role == Qt.ItemDataRole.DecorationRole:
-            if row not in self._requested:
-                self._requested.add(row)
-                self.pool.start(_ImageJob(self.signals, self.generation, row, frame, THUMB_SIZE))
-            return self.thumbs.get(row, self._placeholder)
+            if frame.stem not in self._requested:
+                self._requested.add(frame.stem)
+                self.pool.start(_ImageJob(self.signals, self.generation, frame, THUMB_SIZE))
+            return self.thumbs.get(frame.stem, self._placeholder)
         if role == Qt.ItemDataRole.ToolTipRole:
-            info = self.ratings.get(row)
+            info = self.ratings.get(frame.stem)
             lines = [p.name for p in frame.files]
             if info:
                 lines += [f"{name}: {value}" for name, value in info.sources.items()]
@@ -202,12 +258,20 @@ class FrameModel(QAbstractListModel):
 
     def set_rating(self, row: int, rating: int) -> None:
         """Write the rating to the frame's files, then re-read it from them."""
-        write_rating(self.frames[row], rating)
-        self.ratings[row] = read_rating(self.frames[row])
+        frame = self.frames[row]
+        write_rating(frame, rating)
+        self._rated_here.add(frame.stem)
+        self.ratings[frame.stem] = read_rating(frame)
         index = self.index(row)
         self.dataChanged.emit(index, index)
 
-    def _on_thumb(self, generation, row, image):
+    def _changed(self, stem: str, roles=()) -> None:
+        row = self.row_of(stem)
+        if row is not None:
+            index = self.index(row)
+            self.dataChanged.emit(index, index, list(roles))
+
+    def _on_thumb(self, generation, stem, image):
         if generation == self.generation:
             # Centre every thumbnail on a square so labels line up for both orientations
             tile = QPixmap(THUMB_SIZE, THUMB_SIZE)
@@ -217,22 +281,26 @@ class FrameModel(QAbstractListModel):
                 (THUMB_SIZE - image.width()) // 2, (THUMB_SIZE - image.height()) // 2, image
             )
             painter.end()
-            self.thumbs[row] = tile
-            index = self.index(row)
-            self.dataChanged.emit(index, index, [Qt.ItemDataRole.DecorationRole])
+            self.thumbs[stem] = tile
+            self._changed(stem, [Qt.ItemDataRole.DecorationRole])
 
-    def _on_thumb_failed(self, generation, row, message):
+    def _on_thumb_failed(self, generation, stem, message):
         if generation == self.generation:
             failed = QPixmap(THUMB_SIZE, THUMB_SIZE)
             failed.fill(QColor(theme.THUMB_FAILED))
-            self.thumbs[row] = failed
+            self.thumbs[stem] = failed
+            self._changed(stem, [Qt.ItemDataRole.DecorationRole])
 
     def _on_ratings(self, generation, batch):
         if generation != self.generation or not batch:
             return
-        for row, info in batch:
-            self.ratings[row] = info
-        self.dataChanged.emit(self.index(batch[0][0]), self.index(batch[-1][0]))
+        for stem, info in batch:
+            # The background read started before any rating made since; never let it
+            # overwrite a rating the user has just set.
+            if stem not in self._rated_here:
+                self.ratings[stem] = info
+        if self.frames:
+            self.dataChanged.emit(self.index(0), self.index(len(self.frames) - 1))
 
 
 # --- Grid pane ---------------------------------------------------------------------------
@@ -368,7 +436,7 @@ class RatingBar(QWidget):
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setToolTip("Click a star to rate (keys 1-5); × clears (key 0)")
+        self.setToolTip("Click a star to rate (keys 1-5); × clears (key 0 or `)")
         width = self.PAD + 5 * self.STAR + 4 * self.GAP + self.CLEAR_W + 6
         self.setFixedSize(width, 58)
 
@@ -465,7 +533,7 @@ class ViewerPane(QWidget):
     def __init__(self):
         super().__init__()
         self.image = ImageView()
-        self.info = QLabel("Open a folder (Ctrl+O). Keys 1-5 rate, 0 clears.")
+        self.info = QLabel("Open a folder (Ctrl+O). Keys 1-5 rate, 0 or ` clears.")
         self.info.setObjectName("frameInfo")
         self.info.setTextFormat(Qt.TextFormat.RichText)
         self.rating_bar = RatingBar()
@@ -542,9 +610,26 @@ class MainWindow(QMainWindow):
         toolbar = self.addToolBar("Main")
         toolbar.setMovable(False)
         toolbar.addAction(open_action)
+        toolbar.addSeparator()
+        toolbar.addWidget(QLabel("Sort"))
+        self.sort_key = QComboBox()
+        for label, key in (("Name", "name"), ("Capture date", "date"), ("Rating", "rating")):
+            self.sort_key.addItem(label, key)
+        self.sort_key.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # keep number keys for rating
+        self.sort_key.currentIndexChanged.connect(lambda _i: self.apply_sort())
+        toolbar.addWidget(self.sort_key)
+        self.sort_descending = QToolButton()
+        self.sort_descending.setCheckable(True)
+        self.sort_descending.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.sort_descending.toggled.connect(lambda _on: self.apply_sort())
+        toolbar.addWidget(self.sort_descending)
+        self._show_sort_direction()
         for value in range(6):
             action = QAction("Clear rating" if value == 0 else f"Rate {value}", self)
-            action.setShortcut(QKeySequence(str(value)))
+            if value == 0:  # ` sits next to 1-5, so one hand can rate and clear
+                action.setShortcuts([QKeySequence("0"), QKeySequence("`")])
+            else:
+                action.setShortcut(QKeySequence(str(value)))
             action.triggered.connect(lambda _=False, v=value: self.rate_selected(v))
             self.addAction(action)
 
@@ -553,8 +638,24 @@ class MainWindow(QMainWindow):
         if folder:
             self.open_folder(Path(folder))
 
+    def _show_sort_direction(self):
+        descending = self.sort_descending.isChecked()
+        self.sort_descending.setText("↓ Descending" if descending else "↑ Ascending")
+
+    def apply_sort(self):
+        """Reorder the grid by the chosen key and direction; the current frame stays current."""
+        self._show_sort_direction()
+        current = self.grid.currentIndex()
+        stem = self.model.frames[current.row()].stem if current.isValid() else None
+        self.model.sort_frames(self.sort_key.currentData(), self.sort_descending.isChecked())
+        if stem is not None:
+            self.grid.scrollTo(self.model.index(self.model.row_of(stem)))
+        self.grid.setFocus()
+
     def open_folder(self, folder: Path):
         self.model.set_folder(folder)
+        if self.sort_key.currentData() != "name" or self.sort_descending.isChecked():
+            self.model.sort_frames(self.sort_key.currentData(), self.sort_descending.isChecked())
         self.view.set_image(None)
         self.setWindowTitle(f"Photo culling - {folder}")
         self.statusBar().showMessage(f"{len(self.model.frames)} frames in {folder}")
@@ -591,7 +692,7 @@ class MainWindow(QMainWindow):
         self.view.set_image(None, "Loading…")
         frame = self.model.frames[current.row()]
         self.model.pool.start(
-            _ImageJob(self._signals, self._view_generation, current.row(), frame, VIEW_SIZE),
+            _ImageJob(self._signals, self._view_generation, frame, VIEW_SIZE),
             1,
         )
 
@@ -608,4 +709,5 @@ class MainWindow(QMainWindow):
         if not index.isValid():
             return
         row = index.row()
-        self.viewer.show_frame(self.model.frames[row], self.model.ratings.get(row))
+        frame = self.model.frames[row]
+        self.viewer.show_frame(frame, self.model.ratings.get(frame.stem))

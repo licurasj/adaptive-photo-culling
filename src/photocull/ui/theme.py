@@ -62,6 +62,18 @@ QToolButton:focus, QPushButton:focus {{ border-color: {ACCENT}; }}
 QPushButton:default {{ background: {ACCENT}; border-color: {ACCENT}; color: {TEXT_ON_ACCENT}; }}
 QPushButton:default:hover {{ background: {ACCENT_HOVER}; }}
 QToolButton:disabled, QPushButton:disabled {{ color: {TEXT_DIM}; background: {WINDOW}; }}
+QToolButton:checked {{ background: {CONTROL}; }}
+QToolBar QLabel {{ color: {TEXT_DIM}; }}
+QComboBox {{
+    background: {CONTROL}; color: {TEXT};
+    border: 1px solid {BORDER}; border-radius: {RADIUS}px;
+    padding: 4px 10px; min-height: 18px;
+}}
+QComboBox:hover {{ background: {CONTROL_HOVER}; }}
+QComboBox QAbstractItemView {{
+    background: {CONTROL}; color: {TEXT}; border: 1px solid {BORDER};
+    selection-background-color: {ACCENT}; selection-color: {TEXT_ON_ACCENT}; outline: 0;
+}}
 
 QListView {{
     background: {WELL}; border: 1px solid {CANVAS}; border-radius: {RADIUS_LARGE}px;

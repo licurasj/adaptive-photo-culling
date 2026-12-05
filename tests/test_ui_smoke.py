@@ -84,6 +84,72 @@ def test_auto_advance_moves_to_next_frame(app, tmp_path):
     window.model.pool.waitForDone()
 
 
+def _open(tmp_path, names_and_ratings):
+    for name, rating in names_and_ratings:
+        path = make_jpeg(tmp_path / f"{name}.JPG")
+        if rating:
+            write_rating(Frame(name, jpeg=path), rating)
+    window = MainWindow()
+    window.show()
+    window.open_folder(tmp_path)
+    wait_until(lambda: len(window.model.ratings) == len(names_and_ratings))
+    return window
+
+
+def _order(window):
+    return [frame.stem for frame in window.model.frames]
+
+
+def test_backtick_clears_rating(app, tmp_path):
+    window = _open(tmp_path, [("DSC_0001", 3)])
+    QTest.keyClick(window, Qt.Key.Key_QuoteLeft)
+    assert window.model.rating(0) == 0
+    assert read_rating(Frame("DSC_0001", jpeg=tmp_path / "DSC_0001.JPG")).rating == 0
+    window.close()
+    window.model.pool.waitForDone()
+
+
+def test_background_read_does_not_undo_a_new_rating(app, tmp_path):
+    window = _open(tmp_path, [("DSC_0001", 0)])
+    model = window.model
+    stale = read_rating(model.frames[0])  # what a slow background read would deliver: 0
+    model.set_rating(0, 5)
+    model._on_ratings(model.generation, [("DSC_0001", stale)])
+    assert model.rating(0) == 5
+    window.close()
+    model.pool.waitForDone()
+
+
+def test_sort_by_name_rating_and_date_keeps_current_frame(app, tmp_path):
+    from datetime import datetime
+
+    window = _open(tmp_path, [("DSC_0001", 2), ("DSC_0002", 5), ("DSC_0003", 0), ("DSC_0004", 5)])
+    assert _order(window) == ["DSC_0001", "DSC_0002", "DSC_0003", "DSC_0004"]
+    window.grid.setCurrentIndex(window.model.index(2))  # DSC_0003
+
+    window.sort_descending.setChecked(True)
+    assert _order(window) == ["DSC_0004", "DSC_0003", "DSC_0002", "DSC_0001"]
+
+    window.sort_key.setCurrentIndex(window.sort_key.findData("rating"))
+    assert _order(window) == ["DSC_0002", "DSC_0004", "DSC_0001", "DSC_0003"]  # ties by name
+    window.sort_descending.setChecked(False)
+    assert _order(window) == ["DSC_0003", "DSC_0001", "DSC_0002", "DSC_0004"]
+    assert window.model.frames[window.grid.currentIndex().row()].stem == "DSC_0003"
+    assert window.viewer.rating_bar.rating == 0
+
+    # Capture date: frame 4 shot first, frame 1 last (generated files have no EXIF date,
+    # so give the model the times directly)
+    times = {"DSC_0004": 1, "DSC_0002": 2, "DSC_0003": 3, "DSC_0001": 4}
+    window.model._times = {s: datetime(2025, 1, 1, 0, 0, t) for s, t in times.items()}
+    window.sort_key.setCurrentIndex(window.sort_key.findData("date"))
+    assert _order(window) == ["DSC_0004", "DSC_0002", "DSC_0003", "DSC_0001"]
+
+    QTest.keyClick(window, Qt.Key.Key_4)  # rating still goes to the current frame
+    assert read_rating(Frame("DSC_0003", jpeg=tmp_path / "DSC_0003.JPG")).rating == 4
+    window.close()
+    window.model.pool.waitForDone()
+
+
 def test_theme_stylesheet_is_accepted(app):
     """Qt only warns about a stylesheet it cannot parse; make that a failure."""
     from PySide6.QtCore import qInstallMessageHandler
