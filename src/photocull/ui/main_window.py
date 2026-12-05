@@ -19,6 +19,7 @@ from PySide6.QtGui import (
     QAction,
     QColor,
     QImage,
+    QImageIOHandler,
     QImageReader,
     QKeySequence,
     QPainter,
@@ -70,6 +71,10 @@ def load_image(frame: Frame, max_size: int) -> QImage:
         buffer.open(QBuffer.OpenModeFlag.ReadOnly)
         reader = QImageReader(buffer, b"jpeg")
     reader.setAutoTransform(True)
+    if reader.transformation() != QImageIOHandler.Transformation.TransformationNone:
+        # The embedded JPEG carries its own EXIF orientation (Nikon Z does this) and
+        # auto-transform already turns it upright; turning it again would double it.
+        rotation = 0
     size = reader.size()
     if size.isValid() and max(size.width(), size.height()) > max_size:
         reader.setScaledSize(size.scaled(max_size, max_size, Qt.AspectRatioMode.KeepAspectRatio))

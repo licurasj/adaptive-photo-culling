@@ -79,3 +79,33 @@ def test_theme_stylesheet_is_accepted(app):
         app.setPalette(old_palette)
         qInstallMessageHandler(previous)
     assert [m for m in messages if "parse" in m.lower()] == []
+
+
+def _preview_jpeg(orientation=None):
+    """A landscape 60x40 JPEG as a camera embeds it, optionally with an EXIF orientation tag."""
+    import io
+
+    from PIL import Image
+
+    kwargs = {}
+    if orientation is not None:
+        exif = Image.Exif()
+        exif[0x0112] = orientation
+        kwargs["exif"] = exif.tobytes()
+    buffer = io.BytesIO()
+    Image.new("RGB", (60, 40), (90, 90, 90)).save(buffer, "JPEG", **kwargs)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    "orientation",
+    [None, 8],  # 8 = "Rotate 270 CW", as in a Nikon Z portrait NEF's embedded JPEG
+)
+def test_raw_preview_portrait_turned_once(app, tmp_path, monkeypatch, orientation):
+    from photocull.imaging.preview import RawPreview
+    from photocull.ui import main_window
+
+    preview = RawPreview(jpeg=_preview_jpeg(orientation), rotation=270)
+    monkeypatch.setattr(main_window, "raw_preview", lambda _path: preview)
+    image = main_window.load_image(Frame("DSC_0001", raw=tmp_path / "DSC_0001.NEF"), 2048)
+    assert (image.width(), image.height()) == (40, 60)
