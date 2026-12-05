@@ -1,0 +1,30 @@
+# New-project policy. Merge with existing attributes; never replace LFS/vendor rules blindly.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+# Known binary formats: no newline conversion, text diff, or text merge.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.7z binary
+*.jar binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.mp3 binary
+*.mp4 binary
+*.sqlite binary
+*.db binary
+*.p12 binary
+*.pfx binary
+# Put justified path-specific encoding/EOL exceptions and existing LFS rules below.

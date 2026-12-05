@@ -1,0 +1,13 @@
+root = true
+
+[*]
+end_of_line = lf
+insert_final_newline = true
+
+[*.{bat,cmd}]
+end_of_line = crlf
+
+# Set encoding only for ordinary source/document formats; preserve vendor/legacy encodings.
+[*.{md,py,dart,swift,c,h,cpp,hpp,cs,js,jsx,ts,tsx,json,yml,yaml,toml,html,css,sh}]
+charset = utf-8
+# Framework-specific indentation belongs in project overrides.

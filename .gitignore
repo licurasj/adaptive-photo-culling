@@ -1,0 +1,42 @@
+.env
+.env.*
+!.env.example
+.codex/*.local.toml
+# Add the framework's normal ignore rules when application code is created.
+
+# Cross-platform filesystem metadata (not a permission boundary)
+.DS_Store
+._*
+__MACOSX/
+.Spotlight-V100/
+.Trashes/
+.fseventsd/
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Local machine / agent state; retain AGENTS.md, CLAUDE.md and shared guidance
+.claude/settings.local.json
+.claude/worktrees/
+.claude/sessions/
+.codex/auth.json
+.codex/sessions/
+.codex/log/
+.codex/logs/
+__pycache__/
+*.pyc
+# Add framework-specific cache/build ignores when selecting the toolchain.
+# Do not broadly ignore lockfiles, scripts, .claude/ or .codex/ configuration.
+
+
+# Defensive exclusions if private context is accidentally placed under this source root.
+/coordination/
+/.agent-context/
+
+# Python
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
