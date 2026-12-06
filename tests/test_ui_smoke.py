@@ -5,6 +5,7 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+QtGui = pytest.importorskip("PySide6.QtGui")
 
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -202,3 +203,155 @@ def test_raw_preview_portrait_turned_once(app, tmp_path, monkeypatch, orientatio
     monkeypatch.setattr(main_window, "raw_preview", lambda _path: preview)
     image = main_window.load_image(Frame("DSC_0001", raw=tmp_path / "DSC_0001.NEF"), 2048)
     assert (image.width(), image.height()) == (40, 60)
+
+
+def test_rating_sort_applies_when_ratings_arrive_and_change(app, tmp_path):
+    """Review C-2: sort by rating chosen before opening, then ratings arrive and change."""
+    for name, rating in [("A", 1), ("B", 5), ("C", 3)]:
+        path = make_jpeg(tmp_path / f"{name}.JPG")
+        write_rating(Frame(name, jpeg=path), rating)
+    window = MainWindow()
+    window.show()
+    window.sort_key.setCurrentIndex(window.sort_key.findData("rating"))
+    window.sort_descending.setChecked(True)
+    window.open_folder(tmp_path)
+    wait_until(lambda: len(window.model.ratings) == 3)
+    QTest.qWait(50)
+    assert _order(window) == ["B", "C", "A"]
+    assert window.grid.currentIndex().row() == 0  # untouched: moved to the new first frame
+
+    window.grid.setCurrentIndex(window.model.index(2))  # A (1 star)
+    QTest.keyClick(window, Qt.Key.Key_4)  # A moves up; the current frame stays A
+    assert _order(window) == ["B", "A", "C"]
+    assert window.model.frames[window.grid.currentIndex().row()].stem == "A"
+    window.close()
+    window.model.pool.waitForDone()
+
+
+def test_auto_advance_follows_the_order_before_re_sorting(app, tmp_path):
+    window = _open(tmp_path, [("A", 0), ("B", 0), ("C", 0)])
+    window.sort_key.setCurrentIndex(window.sort_key.findData("rating"))  # ascending
+    window.grid.setCurrentIndex(window.model.index(0))
+    window.viewer.auto_advance.setChecked(True)
+    QTest.keyClick(window, Qt.Key.Key_5)  # A goes to the end; next is B
+    assert _order(window) == ["B", "C", "A"]
+    assert window.model.frames[window.grid.currentIndex().row()].stem == "B"
+    QTest.keyClick(window, Qt.Key.Key_3)  # B -> 3; next is C
+    assert _order(window) == ["C", "B", "A"]
+    assert window.model.frames[window.grid.currentIndex().row()].stem == "C"
+    window.close()
+    window.model.pool.waitForDone()
+
+
+def test_one_bad_frame_does_not_stop_the_rating_read(app, tmp_path, monkeypatch):
+    """Review C-3: an error reading one frame leaves the others' ratings intact."""
+    from photocull.ui import main_window
+
+    real = main_window.read_rating
+
+    def flaky(frame):
+        if frame.stem == "A":
+            raise OSError("unreadable")
+        return real(frame)
+
+    monkeypatch.setattr(main_window, "read_rating", flaky)
+    for name in "ABC":
+        write_rating(Frame(name, jpeg=make_jpeg(tmp_path / f"{name}.JPG")), 4)
+    window = MainWindow()
+    window.open_folder(tmp_path)
+    loaded = []
+    window.model.ratings_loaded.connect(lambda: loaded.append(True))
+    wait_until(lambda: loaded)
+    assert [window.model.rating(r) for r in range(3)] == [0, 4, 4]
+    window.close()
+    window.model.pool.waitForDone()
+
+
+def test_star_bar_rates_only_the_current_frame(app, tmp_path):
+    """Lucas's answer Q-a: the bar rates the frame it shows; keys rate the selection."""
+    window = _open(tmp_path, [("A", 0), ("B", 0), ("C", 0)])
+    window.grid.selectAll()
+    window.grid.selectionModel().setCurrentIndex(
+        window.model.index(1), window.grid.selectionModel().SelectionFlag.NoUpdate
+    )
+    bar = window.viewer.rating_bar
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton, pos=bar._star_rect(2).center().toPoint())
+    assert [window.model.rating(r) for r in range(3)] == [0, 2, 0]
+    QTest.keyClick(window, Qt.Key.Key_5)
+    assert [window.model.rating(r) for r in range(3)] == [5, 5, 5]
+    window.close()
+    window.model.pool.waitForDone()
+
+
+def test_empty_folder_resets_the_viewer_and_drops_a_late_preview(app, tmp_path):
+    """Review C-5: a preview decoded for the old folder must not appear afterwards."""
+    from PySide6.QtGui import QImage
+
+    full = tmp_path / "full"
+    full.mkdir()
+    window = _open(full, [("A", 2)])
+    old_generation = window._view_generation
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    window.open_folder(empty)
+    window._on_view_image(old_generation, "A", QImage(10, 10, QImage.Format.Format_RGB32))
+    assert window.view._image is None
+    assert window.model.rowCount() == 0
+    assert not window.viewer.rating_bar.isEnabled()
+    assert window.viewer.info.text() == window.viewer.EMPTY_TEXT
+    window.close()
+    window.model.pool.waitForDone()
+
+
+def test_date_sort_with_a_vanished_file(app, tmp_path):
+    """Review C-7: a file deleted after the folder was read sorts last, without an error."""
+    window = _open(tmp_path, [("A", 0), ("B", 0), ("C", 0)])
+    (tmp_path / "A.JPG").unlink()
+    window.sort_key.setCurrentIndex(window.sort_key.findData("date"))
+    assert _order(window)[-1] == "A"
+    window.close()
+    window.model.pool.waitForDone()
+
+
+def test_jpeg_is_not_held_open_while_decoding(app, tmp_path, monkeypatch):
+    """Review C-1: the image is decoded from bytes in memory, not from the file."""
+    from photocull.ui import main_window
+
+    path = make_jpeg(tmp_path / "A.JPG")
+    opened = []
+    monkeypatch.setattr(
+        main_window, "QImageReader",
+        lambda *args: opened.append(args) or QtGui.QImageReader(*args),
+    )
+    image = main_window.load_image(Frame("A", jpeg=path), 2048)
+    assert not image.isNull()
+    assert all(not isinstance(a, str) for args in opened for a in args)
+
+
+def test_paired_jpeg_that_cannot_be_decoded_falls_back_to_the_raw(app, tmp_path, monkeypatch):
+    """Lucas's answer Q-d."""
+    from photocull.imaging.preview import RawPreview
+    from photocull.ui import main_window
+
+    broken = tmp_path / "A.JPG"
+    broken.write_bytes(b"\xff\xd8 not really a jpeg")
+    preview = RawPreview(jpeg=_preview_jpeg(), rotation=0)
+    monkeypatch.setattr(main_window, "raw_preview", lambda _path: preview)
+    image = main_window.load_image(Frame("A", jpeg=broken, raw=tmp_path / "A.NEF"), 2048)
+    assert (image.width(), image.height()) == (60, 40)
+    with pytest.raises(main_window.PreviewError):
+        main_window.load_image(Frame("A", jpeg=broken), 2048)
+
+
+def test_duplicate_stems_are_named_in_the_status_bar(app, tmp_path):
+    """Review M-2."""
+    make_jpeg(tmp_path / "A.JPG")
+    make_jpeg(tmp_path / "A.jpeg")
+    (tmp_path / "A.NEF").write_bytes(b"raw")
+    (tmp_path / "A.NRW").write_bytes(b"raw")
+    window = MainWindow()
+    window.open_folder(tmp_path)
+    message = window.statusBar().currentMessage()
+    assert "not shown: A.JPG (same name as A.jpeg), A.NRW (same name as A.NEF)" in message
+    window.close()
+    window.model.pool.waitForDone()

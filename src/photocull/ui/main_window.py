@@ -12,7 +12,6 @@ from PySide6.QtCore import (
     QAbstractListModel,
     QBuffer,
     QByteArray,
-    QModelIndex,
     QObject,
     QPointF,
     QRectF,
@@ -53,7 +52,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from photocull.core.frames import Frame, scan_folder
+from photocull.core.frames import JPEG_EXTENSIONS, Frame, scan_folder
 from photocull.imaging.preview import PreviewError, raw_preview
 from photocull.metadata.exif import capture_time
 from photocull.metadata.ratings import RatingInfo, read_rating, write_rating
@@ -68,6 +67,11 @@ def stars_text(rating: int) -> str:
     if rating < 0:
         return "rejected"
     return "★" * rating
+
+
+def _kept(frame: Frame, duplicate: Path) -> Path:
+    """The file used instead of duplicate (same stem and kind)."""
+    return frame.jpeg if duplicate.suffix.lower() in JPEG_EXTENSIONS else frame.raw
 
 
 def _font(pixels: int) -> QFont:
@@ -85,18 +89,28 @@ def _rounded(painter: QPainter, rect: QRectF, radius: float, colour: str | QColo
 def load_image(frame: Frame, max_size: int) -> QImage:
     """Decode a frame for display, no larger than max_size on its long side.
 
-    Uses the JPEG when the frame has one, otherwise the RAW's embedded preview.
+    Uses the JPEG when the frame has one, otherwise (or when the JPEG cannot be
+    read or decoded) the RAW's embedded preview. A JPEG is read into memory first and
+    decoded from there, so no file stays open while it decodes: on Windows an open
+    handle would block a rating write to that file.
     """
-    rotation = 0
     if frame.jpeg is not None:
-        reader = QImageReader(str(frame.jpeg))
-    else:
-        preview = raw_preview(frame.raw)
-        rotation = preview.rotation
-        buffer = QBuffer()
-        buffer.setData(QByteArray(preview.jpeg))
-        buffer.open(QBuffer.OpenModeFlag.ReadOnly)
-        reader = QImageReader(buffer, b"jpeg")
+        try:
+            return _decode(frame.jpeg.read_bytes(), max_size, 0)
+        except (OSError, PreviewError):
+            if frame.raw is None:
+                raise
+    preview = raw_preview(frame.raw)
+    return _decode(preview.jpeg, max_size, preview.rotation)
+
+
+def _decode(data: bytes, max_size: int, rotation: int) -> QImage:
+    """Decode image bytes; rotation (degrees clockwise) applies only when the image
+    has no orientation tag of its own."""
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    buffer.open(QBuffer.OpenModeFlag.ReadOnly)
+    reader = QImageReader(buffer)
     reader.setAutoTransform(True)
     if reader.transformation() != QImageIOHandler.Transformation.TransformationNone:
         # The embedded JPEG carries its own EXIF orientation (Nikon Z does this) and
@@ -116,7 +130,7 @@ def load_image(frame: Frame, max_size: int) -> QImage:
 class _Signals(QObject):
     image_ready = Signal(int, str, QImage)  # generation, frame stem, image
     image_failed = Signal(int, str, str)
-    ratings_ready = Signal(int, list)  # generation, [(stem, RatingInfo)]
+    ratings_ready = Signal(int, list, bool)  # generation, [(stem, RatingInfo)], last batch
 
 
 class _ImageJob(QRunnable):
@@ -128,7 +142,7 @@ class _ImageJob(QRunnable):
         signals, generation, frame, max_size = self.args
         try:
             signals.image_ready.emit(generation, frame.stem, load_image(frame, max_size))
-        except Exception as exc:  # shown in the UI; one bad file must not stop the rest
+        except Exception as exc:  # noqa: BLE001 - shown on the tile; one bad file must not stop the rest
             signals.image_failed.emit(generation, frame.stem, str(exc))
 
 
@@ -141,11 +155,14 @@ class _RatingsJob(QRunnable):
         signals, generation, frames = self.args
         batch = []
         for frame in frames:
-            batch.append((frame.stem, read_rating(frame)))
+            try:
+                batch.append((frame.stem, read_rating(frame)))
+            except Exception:  # noqa: BLE001, S112 - one unreadable frame must not stop the rest
+                continue  # left without a rating; it shows as unrated
             if len(batch) >= 50:
-                signals.ratings_ready.emit(generation, batch)
+                signals.ratings_ready.emit(generation, batch, False)
                 batch = []
-        signals.ratings_ready.emit(generation, batch)
+        signals.ratings_ready.emit(generation, batch, True)
 
 
 SORT_KEYS = ("name", "date", "rating")
@@ -155,9 +172,13 @@ class FrameModel(QAbstractListModel):
     """The frames of one folder. Ratings and thumbnails are kept per frame (by stem), so
     sorting only reorders `frames`."""
 
+    ratings_loaded = Signal()  # the background rating read of the folder has finished
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.frames: list[Frame] = []
+        self.sort_key = "name"
+        self.sort_descending = False
         self.ratings: dict[str, RatingInfo] = {}
         self.thumbs: dict[str, QPixmap] = {}
         self._requested: set[str] = set()
@@ -173,6 +194,8 @@ class FrameModel(QAbstractListModel):
         self._placeholder.fill(QColor(theme.THUMB_EMPTY))
 
     def set_folder(self, folder: Path) -> None:
+        """Show the frames of folder, in the current sort order."""
+        self.pool.clear()  # queued jobs of the previous folder are no longer needed
         self.beginResetModel()
         self.generation += 1
         self.frames = scan_folder(folder)
@@ -182,10 +205,12 @@ class FrameModel(QAbstractListModel):
         self._rated_here.clear()
         self._times.clear()
         self.endResetModel()
+        if (self.sort_key, self.sort_descending) != ("name", False):
+            self.sort_frames(self.sort_key, self.sort_descending)
         self.pool.start(_RatingsJob(self.signals, self.generation, list(self.frames)))
 
-    def rowCount(self, parent=QModelIndex()) -> int:
-        return 0 if parent.isValid() else len(self.frames)
+    def rowCount(self, parent=None) -> int:
+        return 0 if parent is not None and parent.isValid() else len(self.frames)
 
     def row_of(self, stem: str) -> int | None:
         for row, frame in enumerate(self.frames):
@@ -202,7 +227,10 @@ class FrameModel(QAbstractListModel):
         return info is None or info.consistent
 
     def capture_time(self, frame: Frame) -> datetime:
-        """EXIF capture time; the file's modified time when there is none. Read once per frame."""
+        """EXIF capture time; the file's modified time when there is none. Read once per frame.
+
+        A frame whose files have gone since the folder was read sorts after every
+        dated frame (first when descending)."""
         if frame.stem not in self._times:
             when = None
             for path in frame.files:
@@ -210,12 +238,24 @@ class FrameModel(QAbstractListModel):
                 if when is not None:
                     break
             if when is None:
-                when = datetime.fromtimestamp(frame.files[0].stat().st_mtime)
+                try:
+                    when = datetime.fromtimestamp(frame.files[0].stat().st_mtime)
+                except OSError:
+                    when = datetime.max
             self._times[frame.stem] = when
         return self._times[frame.stem]
 
+    def resort(self) -> None:
+        """Apply the current sort again when it depends on ratings."""
+        if self.sort_key == "rating" and self.frames:
+            self.sort_frames(self.sort_key, self.sort_descending)
+
     def sort_frames(self, key: str, descending: bool = False) -> None:
-        """Reorder the frames by name, capture date or rating. Ties keep name order."""
+        """Reorder the frames by name, capture date or rating. Ties keep name order.
+
+        The order is remembered: a later folder opens in it, and a rating order is
+        applied again whenever ratings arrive or change."""
+        self.sort_key, self.sort_descending = key, descending
         by_name = sorted(self.frames, key=lambda f: f.stem.casefold())
         if key == "name":
             ordered = by_name[::-1] if descending else by_name
@@ -256,14 +296,20 @@ class FrameModel(QAbstractListModel):
             return "\n".join(lines)
         return None
 
-    def set_rating(self, row: int, rating: int) -> None:
-        """Write the rating to the frame's files, then re-read it from them."""
+    def set_rating(self, row: int, rating: int, resort: bool = True) -> None:
+        """Write the rating to the frame's files, then re-read it from them.
+
+        The files are re-read even when the write fails, so the display shows what is
+        really stored (a failed write may have changed some files of the frame)."""
         frame = self.frames[row]
-        write_rating(frame, rating)
-        self._rated_here.add(frame.stem)
-        self.ratings[frame.stem] = read_rating(frame)
-        index = self.index(row)
-        self.dataChanged.emit(index, index)
+        try:
+            write_rating(frame, rating)
+        finally:
+            self._rated_here.add(frame.stem)
+            self.ratings[frame.stem] = read_rating(frame)
+            self._changed(frame.stem)
+            if resort:
+                self.resort()
 
     def _changed(self, stem: str, roles=()) -> None:
         row = self.row_of(stem)
@@ -291,16 +337,19 @@ class FrameModel(QAbstractListModel):
             self.thumbs[stem] = failed
             self._changed(stem, [Qt.ItemDataRole.DecorationRole])
 
-    def _on_ratings(self, generation, batch):
-        if generation != self.generation or not batch:
+    def _on_ratings(self, generation, batch, last=False):
+        if generation != self.generation:
             return
         for stem, info in batch:
             # The background read started before any rating made since; never let it
             # overwrite a rating the user has just set.
             if stem not in self._rated_here:
                 self.ratings[stem] = info
-        if self.frames:
+        if batch and self.frames:
+            self.resort()
             self.dataChanged.emit(self.index(0), self.index(len(self.frames) - 1))
+        if last:
+            self.ratings_loaded.emit()
 
 
 # --- Grid pane ---------------------------------------------------------------------------
@@ -529,11 +578,12 @@ class ViewerPane(QWidget):
     """The single-image pane: large image; under it file info, the rating bar and auto-advance."""
 
     rated = Signal(int)
+    EMPTY_TEXT = "Open a folder (Ctrl+O). Keys 1-5 rate, 0 or ` clears."
 
     def __init__(self):
         super().__init__()
         self.image = ImageView()
-        self.info = QLabel("Open a folder (Ctrl+O). Keys 1-5 rate, 0 or ` clears.")
+        self.info = QLabel(self.EMPTY_TEXT)
         self.info.setObjectName("frameInfo")
         self.info.setTextFormat(Qt.TextFormat.RichText)
         self.rating_bar = RatingBar()
@@ -573,6 +623,13 @@ class ViewerPane(QWidget):
         self.rating_bar.set_rating(rating)
         self.rating_bar.setEnabled(True)
 
+    def clear(self) -> None:
+        """No current frame: no image, no file info, rating bar off."""
+        self.image.set_image(None)
+        self.info.setText(self.EMPTY_TEXT)
+        self.rating_bar.set_rating(0)
+        self.rating_bar.setEnabled(False)
+
 
 # --- Window ------------------------------------------------------------------------------
 
@@ -591,9 +648,11 @@ class MainWindow(QMainWindow):
         self.grid = ThumbnailGrid(self.model)
         self.grid.selectionModel().currentChanged.connect(self._on_current_changed)
         self.model.dataChanged.connect(lambda *_: self._update_info())
+        self.model.ratings_loaded.connect(self._on_ratings_loaded)
+        self._opened_stem: str | None = None
 
         self.viewer = ViewerPane()
-        self.viewer.rated.connect(self.rate_selected)
+        self.viewer.rated.connect(self.rate_current)
         self.view = self.viewer.image
 
         splitter = QSplitter()
@@ -653,41 +712,88 @@ class MainWindow(QMainWindow):
         self.grid.setFocus()
 
     def open_folder(self, folder: Path):
-        self.model.set_folder(folder)
-        if self.sort_key.currentData() != "name" or self.sort_descending.isChecked():
-            self.model.sort_frames(self.sort_key.currentData(), self.sort_descending.isChecked())
-        self.view.set_image(None)
+        self.model.set_folder(folder)  # in the sort order chosen in the toolbar
+        self._clear_view()
         self.setWindowTitle(f"Photo culling - {folder}")
-        self.statusBar().showMessage(f"{len(self.model.frames)} frames in {folder}")
-        if self.model.frames:
+        frames = self.model.frames
+        message = f"{len(frames)} frames in {folder}"
+        duplicates = [(f, p) for f in frames for p in f.duplicates]
+        if duplicates:
+            names = ", ".join(
+                f"{p.name} (same name as {_kept(f, p).name})" for f, p in duplicates[:3]
+            )
+            more = f" and {len(duplicates) - 3} more" if len(duplicates) > 3 else ""
+            message += f" · not shown: {names}{more}"
+        self.statusBar().showMessage(message)
+        self._opened_stem = None
+        if frames:
             self.grid.setCurrentIndex(self.model.index(0))
+            self._opened_stem = frames[0].stem
             self.grid.setFocus()
 
+    def _on_ratings_loaded(self):
+        """With a rating sort, the first frame shown at opening may have moved down once the
+        ratings arrived. If the user has not moved or rated yet, go to the new first frame."""
+        current = self.grid.currentIndex()
+        if (
+            self.model.sort_key == "rating"
+            and self._opened_stem is not None
+            and current.isValid()
+            and self.model.frames[current.row()].stem == self._opened_stem
+            and not self.model._rated_here
+        ):
+            self.grid.setCurrentIndex(self.model.index(0))
+        self._opened_stem = None
+
     def rate_selected(self, rating: int):
+        """Keys: rate every selected frame (the current one when nothing is selected)."""
         rows = sorted({i.row() for i in self.grid.selectionModel().selectedIndexes()})
         if not rows and self.grid.currentIndex().isValid():
             rows = [self.grid.currentIndex().row()]
+        self._rate([self.model.frames[row] for row in rows], rating)
+
+    def rate_current(self, rating: int):
+        """Star bar: rate only the frame shown above it, whatever else is selected."""
+        current = self.grid.currentIndex()
+        if current.isValid():
+            self._rate([self.model.frames[current.row()]], rating)
+
+    def _rate(self, frames: list[Frame], rating: int):
+        if not frames:
+            return
+        model = self.model
+        next_stem = None  # auto-advance target: the frame after the rated one, before re-sorting
+        row = model.row_of(frames[0].stem)
+        if self.viewer.auto_advance.isChecked() and len(frames) == 1 and row + 1 < len(model.frames):
+            next_stem = model.frames[row + 1].stem
         errors = []
-        for row in rows:
+        for frame in frames:
             try:
-                self.model.set_rating(row, rating)
-            except Exception as exc:  # report and continue with the other frames
-                errors.append(f"{self.model.frames[row].stem}: {exc}")
+                model.set_rating(model.row_of(frame.stem), rating, resort=False)
+            except Exception as exc:  # noqa: BLE001 - report every failure, keep rating the others
+                errors.append(f"{frame.stem}: {exc}")
+        model.resort()
+        current = self.grid.currentIndex()
         if errors:
             QMessageBox.warning(self, "Rating not written", "\n".join(errors[:20]))
-        elif rows:
-            self.statusBar().showMessage(f"Rated {len(rows)} frame(s): {rating}", 3000)
-            if (
-                self.viewer.auto_advance.isChecked()
-                and len(rows) == 1
-                and rows[0] + 1 < len(self.model.frames)
-            ):
-                self.grid.setCurrentIndex(self.model.index(rows[0] + 1))
+        else:
+            self.statusBar().showMessage(f"Rated {len(frames)} frame(s): {rating}", 3000)
+            if next_stem is not None:
+                current = model.index(model.row_of(next_stem))
+                self.grid.setCurrentIndex(current)
+        if current.isValid():
+            self.grid.scrollTo(current)
+
+    def _clear_view(self):
+        """Forget the large image: a preview still decoding will not be shown."""
+        self._view_generation += 1
+        self.viewer.clear()
 
     def _on_current_changed(self, current, _previous):
-        self._update_info()
         if not current.isValid():
+            self._clear_view()
             return
+        self._update_info()
         self._view_generation += 1
         self.view.set_image(None, "Loading…")
         frame = self.model.frames[current.row()]
