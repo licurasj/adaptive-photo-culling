@@ -26,3 +26,14 @@ def test_scan_changes_nothing(tmp_path):
     before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
     scan_folder(tmp_path)
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_mac_metadata_files_are_skipped_and_duplicates_kept_aside(tmp_path):
+    """Review M-2, M-3."""
+    make_jpeg(tmp_path / "A.JPG")
+    (tmp_path / "._A.JPG").write_bytes(b"\x00\x05\x16\x07 AppleDouble")
+    (tmp_path / "A.NEF").write_bytes(b"raw")
+    (tmp_path / "A.NRW").write_bytes(b"raw")
+    (frame,) = scan_folder(tmp_path)
+    assert (frame.jpeg.name, frame.raw.name) == ("A.JPG", "A.NEF")
+    assert [p.name for p in frame.duplicates] == ["A.NRW"]
