@@ -94,3 +94,30 @@ def test_non_jpeg_is_refused_and_left_alone(tmp_path):
     else:
         raise AssertionError("expected JpegError")
     assert path.read_bytes() == b"not a jpeg"
+
+
+def test_existing_file_at_old_temp_path_is_left_alone(tmp_path, monkeypatch):
+    path = make_jpeg(tmp_path / "A.JPG")
+    other = tmp_path / "A.JPG.photocull-tmp"  # the fixed temporary name used before
+    other.write_bytes(b"someone else's file")
+    write_rating(Frame("A", jpeg=path), 3)
+    assert other.read_bytes() == b"someone else's file"
+    assert read_rating(Frame("A", jpeg=path)).rating == 3
+
+    # A failed replace removes only the temporary file this write created.
+    from photocull.metadata import ratings
+
+    def refuse(_src, _dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ratings.os, "replace", refuse)
+    before = path.read_bytes()
+    try:
+        write_rating(Frame("A", jpeg=path), 5)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("expected OSError")
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["A.JPG", "A.JPG.photocull-tmp"]
+    assert other.read_bytes() == b"someone else's file"

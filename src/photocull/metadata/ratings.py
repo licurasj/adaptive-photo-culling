@@ -12,6 +12,7 @@ This module is the only place that writes to photograph files or sidecars.
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from photocull.core.frames import Frame
 from photocull.metadata import jpeg, xmp
 
 _RAW_HEAD_BYTES = 4 * 1024 * 1024  # embedded XMP sits near the start of a RAW file
+TEMP_SUFFIX = ".photocull-tmp"
 
 
 @dataclass(frozen=True)
@@ -87,16 +89,22 @@ def read_rating(frame: Frame) -> RatingInfo:
 
 
 def _replace_file(path: Path, data: bytes) -> None:
-    """Write data to path through a temporary file in the same folder."""
-    temp = path.with_name(path.name + ".photocull-tmp")
+    """Write data to path through a new temporary file in the same folder.
+
+    The temporary file gets a unique name and is created exclusively, so no existing
+    file is ever truncated; on failure only that file is removed.
+    """
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=TEMP_SUFFIX, dir=path.parent)
+    temp = Path(name)
     try:
-        with temp.open("wb") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, path)
-    finally:
+    except BaseException:
         temp.unlink(missing_ok=True)
+        raise
 
 
 def write_jpeg_rating(path: Path, rating: int) -> None:
