@@ -65,3 +65,12 @@ def test_no_exif_or_not_an_image(tmp_path):
     assert capture_time(plain) is None
     assert capture_time(other) is None
     assert capture_time(tmp_path / "missing.jpg") is None
+
+
+def test_fill_bytes_before_a_marker_are_skipped(tmp_path):
+    """Review M-4: one or more 0xFF fill bytes may precede any JPEG marker."""
+    path = tmp_path / "a.jpg"
+    Image.new("RGB", (8, 8)).save(path, exif=_exif("2025:05:28 11:13:52"))
+    data = path.read_bytes()
+    path.write_bytes(data[:2] + b"\xff\xff" + data[2:])
+    assert capture_time(path) == datetime(2025, 5, 28, 11, 13, 52)

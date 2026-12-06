@@ -25,6 +25,9 @@ def _tiff_block(head: bytes) -> bytes | None:
     pos = 2
     while pos + 4 <= len(head) and head[pos] == 0xFF:
         marker = head[pos + 1]
+        if marker == 0xFF:  # fill byte before a marker
+            pos += 1
+            continue
         if marker in (0xDA, 0xD9):
             return None
         length = int.from_bytes(head[pos + 2 : pos + 4], "big")
