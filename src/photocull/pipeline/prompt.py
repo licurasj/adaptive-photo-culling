@@ -1,0 +1,139 @@
+"""The baseline prompt, answer schema, validation and score-to-star mapping.
+
+Baseline: the plain general prompt of the backend trial without a brief. No star meanings,
+no presets, no memory. Changing any text here changes PROMPT_SHA and so every cache key.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+
+REASON_MAX = 300
+
+SYSTEM_TEXT = """You assess one photograph for a photographer who is culling a shoot.
+Score the image from 0 to 100 against the criteria below.
+Answer with one JSON object only, with these fields:
+- image_id: copy exactly the image ID given in the message.
+- score: an integer from 0 to 100.
+- reason: at most 300 characters. Name what you can see in this photo that decided the score.
+- uncertain: true if the preview is not enough to judge, otherwise false.
+- detail_request: null if you can judge the photo at this size. If one area would change the
+  score and you cannot judge it at this size, give {"region": [left, top, right, bottom] as
+  integers from 0 to 1000 of the image width and height, "why": short} instead. You will then get
+  that area at higher resolution, once.
+Judge only what is visible. Do not guess about things outside the frame."""
+
+CRITERIA_TEXT = """Criteria:
+1. Technical: focus on the main subject, exposure, motion blur that was not intended.
+2. Composition: framing, horizon, distracting elements at the edges.
+3. Moment and content: expression, gesture, light, what the picture shows.
+Intentional softness, fog or blur that serves the picture is not a fault."""
+
+DETAIL_TEXT = """Here is the part of the photo you asked for, at higher resolution.
+This is your final answer for this image: give the full JSON object again, without detail_request."""
+
+
+def user_text(image_id: str) -> str:
+    return f"{CRITERIA_TEXT}\n\nImage ID: {image_id}"
+
+
+def retry_text(errors: list[str]) -> str:
+    return ("Your answer was invalid: " + "; ".join(errors)
+            + ". Answer again with one JSON object that fixes this.")
+
+
+PROMPT_SHA = hashlib.sha256(
+    json.dumps([SYSTEM_TEXT, CRITERIA_TEXT, DETAIL_TEXT, retry_text(["X"])]).encode()
+).hexdigest()[:16]
+
+REGION_SCALE = 1000  # boxes are integers 0-1000 of the image width and height
+
+_DETAIL = {
+    "region": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4},
+    "why": {"type": "string"},
+}
+ANSWER_SCHEMA_JSON = {
+    "type": "object",
+    "properties": {
+        "image_id": {"type": "string"},
+        "score": {"type": "integer"},
+        "reason": {"type": "string"},
+        "uncertain": {"type": "boolean"},
+        "detail_request": {"anyOf": [
+            {"type": "null"},
+            {"type": "object", "properties": _DETAIL, "required": ["region", "why"]},
+        ]},
+    },
+    "required": ["image_id", "score", "reason", "uncertain", "detail_request"],
+}
+ANSWER_SCHEMA_GEMINI = {
+    "type": "OBJECT",
+    "properties": {
+        "image_id": {"type": "STRING"},
+        "score": {"type": "INTEGER"},
+        "reason": {"type": "STRING"},
+        "uncertain": {"type": "BOOLEAN"},
+        "detail_request": {
+            "type": "OBJECT",
+            "nullable": True,
+            "properties": {
+                "region": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                "why": {"type": "STRING"},
+            },
+            "required": ["region", "why"],
+        },
+    },
+    "required": ["image_id", "score", "reason", "uncertain", "detail_request"],
+    "propertyOrdering": ["image_id", "score", "reason", "uncertain", "detail_request"],
+}
+
+
+def stars_for(score: int) -> int:
+    """D-8 equal bands: 0-19 = 1, 20-39 = 2, 40-59 = 3, 60-79 = 4, 80-100 = 5."""
+    return min(5, score // 20 + 1)
+
+
+def _valid_region(region) -> bool:
+    if not (isinstance(region, list) and len(region) == 4):
+        return False
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in region):
+        return False
+    left, top, right, bottom = region
+    return 0 <= left < right <= REGION_SCALE and 0 <= top < bottom <= REGION_SCALE
+
+
+def region_fractions(region: list[int]) -> list[float]:
+    """A valid answer's region as fractions 0-1 of the picture."""
+    return [v / REGION_SCALE for v in region]
+
+
+def validate(raw: str | None, image_id: str) -> tuple[dict | None, list[str]]:
+    """The answer as a dict when it is valid, else None and the list of problems."""
+    errors: list[str] = []
+    try:
+        obj = json.loads(raw)
+    except (json.JSONDecodeError, TypeError) as exc:
+        return None, [f"not JSON: {exc}"]
+    if not isinstance(obj, dict):
+        return None, ["answer is not a JSON object"]
+    if obj.get("image_id") != image_id:
+        errors.append(f"image_id must be {image_id!r}, got {obj.get('image_id')!r}")
+    score = obj.get("score")
+    if not isinstance(score, int) or isinstance(score, bool) or not 0 <= score <= 100:
+        errors.append(f"score must be an integer 0-100, got {score!r}")
+    reason = obj.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        errors.append("reason missing or empty")
+    elif len(reason) > REASON_MAX:
+        errors.append(f"reason longer than {REASON_MAX} characters ({len(reason)})")
+    if not isinstance(obj.get("uncertain"), bool):
+        errors.append("uncertain must be true or false")
+    if "detail_request" not in obj:
+        errors.append("detail_request missing (use null when not needed)")
+    det = obj.get("detail_request")
+    if det is not None and not (
+        isinstance(det, dict) and _valid_region(det.get("region")) and isinstance(det.get("why"), str)
+    ):
+        errors.append("detail_request must be null or have region [left, top, right, bottom] as "
+                      "integers 0-1000 (left < right, top < bottom) and a string why")
+    return (obj if not errors else None), errors
