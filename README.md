@@ -58,6 +58,24 @@ python -m venv .venv
 .venv\Scripts\python -m ruff check .
 ```
 
+## macOS and Linux
+The code is written to be portable, but it has been run and tested on Windows only. These commands
+are the same steps with the other platforms' paths; please report what breaks.
+```
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+.venv/bin/python -m photocull                       # or: .venv/bin/python -m photocull "/path/to/folder"
+.venv/bin/python -m photocull.pipeline "/path/to/folder"
+.venv/bin/python -m photocull.pipeline "/path/to/folder" --backend gemini --model gemini-3.8-flash --key-file KEYFILE
+.venv/bin/python -m pytest
+```
+- Python 3.11 or newer (`brew install python` on a Mac, or python.org).
+- App data goes to `~/.local/share/photocull`, or the folder named by `PHOTOCULL_DATA`.
+- Local model: install Ollama (ollama.com), then `ollama pull gemma4:26b`. The model needs about
+  as much free memory as its download size; a hosted model through `--backend gemini` needs none.
+- RAW previews use the `rawpy` package. It installs ready-built on Apple-silicon Macs; an Intel Mac
+  may have to build it or use JPEG files only.
+
 ## Source layout
 `src/photocull/core` (frames and pairing), `metadata` (rating read and write), `imaging` (RAW previews
 and model previews), `store` (SQLite: file identities, previews, model answers), `pipeline` (model
