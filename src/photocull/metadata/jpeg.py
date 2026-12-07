@@ -54,3 +54,19 @@ def replace_xmp_packet(data: bytes, packet: bytes) -> bytes:
         if marker == 0xE0 or (marker == 0xE1 and data[start + 4 : start + 10] == b"Exif\x00\x00"):
             insert_at = end
     return data[:insert_at] + segment + data[insert_at:]
+
+
+def scan_offset(data: bytes) -> int:
+    """Offset of the start-of-scan marker: everything from here on is image data.
+
+    Rating and other metadata edits change only the header segments before this point,
+    so a hash of data[scan_offset(data):] identifies the picture across such edits.
+    """
+    pos = 2
+    for _marker, _start, end in _segments(data):
+        pos = end
+    while pos + 1 < len(data) and data[pos] == 0xFF and data[pos + 1] == 0xFF:
+        pos += 1  # fill bytes before the marker
+    if data[pos : pos + 2] != b"\xff\xda":
+        raise JpegError("JPEG has no image data")
+    return pos
