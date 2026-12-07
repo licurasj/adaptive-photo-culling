@@ -355,3 +355,41 @@ def test_duplicate_stems_are_named_in_the_status_bar(app, tmp_path):
     assert "not shown: A.JPG (same name as A.jpeg), A.NRW (same name as A.NEF)" in message
     window.close()
     window.model.pool.waitForDone()
+
+
+def test_model_answer_shown_beside_rating_and_never_overwrites_it(app, tmp_path, app_data):
+    from photocull.store.db import Store
+    from photocull.store.identity import content_hash
+
+    photo = make_jpeg(tmp_path / "DSC_0009.JPG")
+    store = Store(app_data)
+    store.record_assessment(
+        source_hash=content_hash(photo), cache_key="k", run_id="r", backend="ollama",
+        model="gemma4:26b", prompt_sha="p", preview_key="v", preview_source="jpeg", status="ok",
+        score=72, stars=4, reason="Sharp eyes, busy background", uncertain=1, calls=1,
+        log_path="x.jsonl")
+    store.close()
+
+    window = MainWindow()
+    window.show()
+    window.open_folder(tmp_path)
+    wait_until(lambda: "DSC_0009" in window.answers)
+    text = window.viewer.model_view.text()
+    assert "★★★★ · 72/100" in text and "unsure" in text and "Sharp eyes" in text
+    assert window.viewer.rating_bar.rating == 0  # the model's stars are not the user's rating
+    assert read_rating(Frame("DSC_0009", jpeg=photo)).rating == 0
+    assert window.model.suggestion(0) == 4  # shown faded in the grid
+    assert window.viewer.rating_bar.suggestion == 4  # and in the star bar
+
+    QTest.keyClick(window, Qt.Key.Key_2)  # the user disagrees
+    assert read_rating(Frame("DSC_0009", jpeg=photo)).rating == 2
+    assert window.viewer.rating_bar.rating == 2
+    assert window.model.suggestion(0) == 0 and window.viewer.rating_bar.suggestion == 0
+    assert "72/100" in window.viewer.model_view.text()  # still shown, dimmed
+    assert "9c9c9c" in window.viewer.model_view.styleSheet()
+    assert window.store.rating(window.source_hashes["DSC_0009"])["origin"] == "app"
+    window.load_answers()  # reloading answers does not touch the rating
+    wait_until(lambda: "DSC_0009" in window.answers)
+    assert read_rating(Frame("DSC_0009", jpeg=photo)).rating == 2
+    window.close()
+    window.model.pool.waitForDone()

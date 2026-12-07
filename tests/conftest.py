@@ -26,3 +26,11 @@ def jpeg_bytes(size=(320, 240), color=(10, 160, 90)):
 @pytest.fixture
 def jpeg_file(tmp_path):
     return make_jpeg(tmp_path / "IMG_0001.JPG")
+
+
+@pytest.fixture(autouse=True)
+def app_data(tmp_path_factory, monkeypatch):
+    """Every test gets its own app data folder, never the user's real one."""
+    folder = tmp_path_factory.mktemp("appdata")
+    monkeypatch.setenv("PHOTOCULL_DATA", str(folder))
+    return folder

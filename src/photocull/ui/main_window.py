@@ -56,6 +56,8 @@ from photocull.core.frames import JPEG_EXTENSIONS, Frame, scan_folder
 from photocull.imaging.preview import PreviewError, raw_preview
 from photocull.metadata.exif import capture_time
 from photocull.metadata.ratings import RatingInfo, read_rating, write_rating
+from photocull.store.db import Store
+from photocull.store.importer import file_hash
 from photocull.ui import theme
 
 THUMB_SIZE = 192
@@ -131,6 +133,7 @@ class _Signals(QObject):
     image_ready = Signal(int, str, QImage)  # generation, frame stem, image
     image_failed = Signal(int, str, str)
     ratings_ready = Signal(int, list, bool)  # generation, [(stem, RatingInfo)], last batch
+    answers_ready = Signal(int, dict, dict)  # generation, {stem: assessment}, {stem: source hash}
 
 
 class _ImageJob(QRunnable):
@@ -165,6 +168,53 @@ class _RatingsJob(QRunnable):
         signals.ratings_ready.emit(generation, batch, True)
 
 
+class _AnswersJob(QRunnable):
+    """Finds the model's latest answer for each frame in the store (by content hash)."""
+
+    def __init__(self, signals, generation, frames, store):
+        super().__init__()
+        self.args = (signals, generation, frames, store)
+
+    def run(self):
+        signals, generation, frames, store = self.args
+        answers, hashes = {}, {}
+        for frame in frames:
+            try:
+                files = {p: file_hash(store, p)[0] for p in frame.files}
+            except Exception:  # noqa: BLE001, S112 - an unreadable file just has no answer
+                continue
+            source = frame.jpeg if frame.jpeg is not None else frame.raw
+            hashes[frame.stem] = files[source]
+            order = [files[source]] + [h for p, h in files.items() if p != source]
+            row = store.latest_assessment(order)
+            if row is not None:
+                answers[frame.stem] = dict(row)
+        signals.answers_ready.emit(generation, answers, hashes)
+
+
+def model_view_text(answer: dict | None) -> str:
+    """The model's view of one frame, as rich text for the viewer."""
+    if answer is None:
+        return "Model: not assessed"
+    who = f"Model ({answer['model']})"
+    if answer["status"] != "ok":
+        return f"{who}: no answer · {answer.get('error') or 'failed'}"
+    flags = []
+    if answer.get("uncertain"):
+        flags.append("unsure")
+    if answer.get("detail_request"):
+        flags.append("looked closer")
+    if answer.get("preview_source") == "raw-embedded":
+        flags.append("from RAW preview")
+    if answer.get("error"):
+        flags.append(answer["error"])
+    head = f"{who}: {'★' * answer['stars']} · {answer['score']}/100"
+    if flags:
+        head += " · " + " · ".join(flags)
+    reason = (answer.get("reason") or "").replace("&", "&amp;").replace("<", "&lt;")
+    return f"{head}<br>{reason}"
+
+
 SORT_KEYS = ("name", "date", "rating")
 
 
@@ -181,6 +231,7 @@ class FrameModel(QAbstractListModel):
         self.sort_descending = False
         self.ratings: dict[str, RatingInfo] = {}
         self.thumbs: dict[str, QPixmap] = {}
+        self.suggestions: dict[str, int] = {}  # stem -> the model's stars (shown faded if unrated)
         self._requested: set[str] = set()
         self._rated_here: set[str] = set()  # rated in the app since the folder was opened
         self._times: dict[str, datetime] = {}
@@ -201,6 +252,7 @@ class FrameModel(QAbstractListModel):
         self.frames = scan_folder(folder)
         self.ratings.clear()
         self.thumbs.clear()
+        self.suggestions.clear()
         self._requested.clear()
         self._rated_here.clear()
         self._times.clear()
@@ -208,6 +260,12 @@ class FrameModel(QAbstractListModel):
         if (self.sort_key, self.sort_descending) != ("name", False):
             self.sort_frames(self.sort_key, self.sort_descending)
         self.pool.start(_RatingsJob(self.signals, self.generation, list(self.frames)))
+
+    def suggestion(self, row: int) -> int:
+        """The model's stars for an unrated frame (0 when none or when the user has rated)."""
+        if self.rating(row) != 0:
+            return 0
+        return self.suggestions.get(self.frames[row].stem, 0)
 
     def rowCount(self, parent=None) -> int:
         return 0 if parent is not None and parent.isValid() else len(self.frames)
@@ -401,17 +459,21 @@ class ThumbnailDelegate(QStyledItemDelegate):
         painter.setFont(_font(11))
         painter.drawText(QRectF(rect.left(), y, rect.width(), _FORMAT_H), centre, frame.formats + mark)
         y += _FORMAT_H
-        if rating != 0:
-            painter.setPen(text if rating > 0 else dim)
-            painter.setFont(_font(20 if rating > 0 else 12))
+        suggested = model.suggestion(row)  # the model's stars, only while the user has not rated
+        shown = rating if rating != 0 else suggested
+        if shown != 0:
+            if rating == 0:
+                painter.setOpacity(theme.SUGGESTION_OPACITY)
+            painter.setPen(text if shown > 0 else dim)
+            painter.setFont(_font(20 if shown > 0 else 12))
             painter.drawText(
-                QRectF(rect.left(), y, rect.width(), _STARS_H), centre, stars_text(rating)
+                QRectF(rect.left(), y, rect.width(), _STARS_H), centre, stars_text(shown)
             )
         y += _STARS_H
-        if rating > 0:
+        if shown > 0:
             width = 22 * 5
             strip = QRectF(rect.left() + (rect.width() - width) / 2, y, width, _STRIP_H)
-            _rounded(painter, strip, _STRIP_H / 2, theme.RATING_COLOURS[rating])
+            _rounded(painter, strip, _STRIP_H / 2, theme.RATING_COLOURS[shown])
         painter.restore()
 
 
@@ -481,6 +543,7 @@ class RatingBar(QWidget):
     def __init__(self):
         super().__init__()
         self.rating = 0
+        self.suggestion = 0  # the model's stars, drawn faded while rating is 0
         self._hover = 0  # 1-5 over a star, 0 over the ×, -1 elsewhere
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -489,8 +552,9 @@ class RatingBar(QWidget):
         width = self.PAD + 5 * self.STAR + 4 * self.GAP + self.CLEAR_W + 6
         self.setFixedSize(width, 58)
 
-    def set_rating(self, rating: int) -> None:
+    def set_rating(self, rating: int, suggestion: int = 0) -> None:
         self.rating = rating
+        self.suggestion = suggestion
         self.update()
 
     def _star_rect(self, value: int) -> QRectF:
@@ -536,8 +600,16 @@ class RatingBar(QWidget):
                 colour = theme.TEXT_ON_ACCENT
             else:
                 colour = theme.STAR_EMPTY
+            faded = (self.isEnabled() and self.rating == 0 and self._hover <= 0
+                     and value <= self.suggestion)
+            if faded:  # the model's suggestion: an empty star with a faded filled one on top
+                painter.setPen(QColor(theme.STAR_EMPTY))
+                painter.drawText(self._star_rect(value), Qt.AlignmentFlag.AlignCenter, "★")
+                painter.setOpacity(theme.SUGGESTION_OPACITY)
+                colour = theme.TEXT_ON_ACCENT
             painter.setPen(QColor(colour))
             painter.drawText(self._star_rect(value), Qt.AlignmentFlag.AlignCenter, "★")
+            painter.setOpacity(1.0)
         painter.setPen(QColor(theme.TEXT if self._hover == 0 else theme.TEXT_DIM))
         painter.setFont(_font(18))
         painter.drawText(self._clear_rect(), Qt.AlignmentFlag.AlignCenter, "×")
@@ -591,6 +663,10 @@ class ViewerPane(QWidget):
         self.rating_bar.rated.connect(self.rated)
         self.auto_advance = Toggle("Auto-advance")
         self.auto_advance.setToolTip("After rating one frame, move to the next")
+        self.model_view = QLabel("")
+        self.model_view.setObjectName("modelView")
+        self.model_view.setTextFormat(Qt.TextFormat.RichText)
+        self.model_view.setWordWrap(True)
 
         bottom = QGridLayout()
         bottom.setContentsMargins(theme.SPACE // 2, 0, theme.SPACE // 2, 0)
@@ -607,8 +683,10 @@ class ViewerPane(QWidget):
         layout.setSpacing(theme.SPACE)
         layout.addWidget(self.image, 1)
         layout.addLayout(bottom)
+        layout.addWidget(self.model_view)
 
-    def show_frame(self, frame: Frame, info: RatingInfo | None) -> None:
+    def show_frame(self, frame: Frame, info: RatingInfo | None,
+                   answer: dict | None = None) -> None:
         rating = info.rating if info else 0
         detail = frame.formats
         if rating < 0:
@@ -620,8 +698,13 @@ class ViewerPane(QWidget):
         self.info.setText(
             f"{frame.stem}<br><span style='color:{theme.TEXT_DIM}'>{detail}</span>"
         )
-        self.rating_bar.set_rating(rating)
+        suggestion = answer["stars"] if answer and answer.get("status") == "ok" else 0
+        self.rating_bar.set_rating(rating, suggestion if rating == 0 else 0)
         self.rating_bar.setEnabled(True)
+        # Once the user has rated the frame the model's view stays readable but dimmed.
+        colour = theme.TEXT_DIM if rating != 0 else theme.TEXT
+        self.model_view.setStyleSheet(f"color: {colour}; padding: 0 {theme.SPACE // 2}px;")
+        self.model_view.setText(model_view_text(answer))
 
     def clear(self) -> None:
         """No current frame: no image, no file info, rating bar off."""
@@ -629,6 +712,7 @@ class ViewerPane(QWidget):
         self.info.setText(self.EMPTY_TEXT)
         self.rating_bar.set_rating(0)
         self.rating_bar.setEnabled(False)
+        self.model_view.setText("")
 
 
 # --- Window ------------------------------------------------------------------------------
@@ -644,6 +728,11 @@ class MainWindow(QMainWindow):
         self._signals = _Signals(self)
         self._signals.image_ready.connect(self._on_view_image)
         self._signals.image_failed.connect(self._on_view_failed)
+        self._signals.answers_ready.connect(self._on_answers)
+        self.store: Store | None = None  # opened with the first folder
+        self.answers: dict[str, dict] = {}  # stem -> the model's latest answer
+        self.source_hashes: dict[str, str] = {}
+        self._answers_generation = 0
 
         self.grid = ThumbnailGrid(self.model)
         self.grid.selectionModel().currentChanged.connect(self._on_current_changed)
@@ -691,6 +780,10 @@ class MainWindow(QMainWindow):
                 action.setShortcut(QKeySequence(str(value)))
             action.triggered.connect(lambda _=False, v=value: self.rate_selected(v))
             self.addAction(action)
+        reload_action = QAction("Reload model answers", self)
+        reload_action.setShortcut(QKeySequence("F5"))
+        reload_action.triggered.connect(self.load_answers)
+        self.addAction(reload_action)
 
     def choose_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Open folder")
@@ -725,11 +818,34 @@ class MainWindow(QMainWindow):
             more = f" and {len(duplicates) - 3} more" if len(duplicates) > 3 else ""
             message += f" · not shown: {names}{more}"
         self.statusBar().showMessage(message)
+        self.load_answers()
         self._opened_stem = None
         if frames:
             self.grid.setCurrentIndex(self.model.index(0))
             self._opened_stem = frames[0].stem
             self.grid.setFocus()
+
+    def load_answers(self):
+        """Look up the model's answers for the open folder in the background (F5 reloads)."""
+        if self.store is None:
+            self.store = Store()
+        self._answers_generation += 1
+        self.answers, self.source_hashes = {}, {}
+        self.model.suggestions = {}
+        self.model.pool.start(_AnswersJob(self._signals, self._answers_generation,
+                                          list(self.model.frames), self.store))
+
+    def _on_answers(self, generation, answers, hashes):
+        if generation != self._answers_generation:
+            return
+        self.answers, self.source_hashes = answers, hashes
+        self.model.suggestions = {
+            stem: a["stars"] for stem, a in answers.items() if a["status"] == "ok"
+        }
+        if self.model.frames:
+            self.model.dataChanged.emit(self.model.index(0),
+                                        self.model.index(len(self.model.frames) - 1))
+        self._update_info()
 
     def _on_ratings_loaded(self):
         """With a rating sort, the first frame shown at opening may have moved down once the
@@ -772,6 +888,9 @@ class MainWindow(QMainWindow):
                 model.set_rating(model.row_of(frame.stem), rating, resort=False)
             except Exception as exc:  # noqa: BLE001 - report every failure, keep rating the others
                 errors.append(f"{frame.stem}: {exc}")
+            else:
+                if self.store is not None and frame.stem in self.source_hashes:
+                    self.store.record_rating(self.source_hashes[frame.stem], rating, "app")
         model.resort()
         current = self.grid.currentIndex()
         if errors:
@@ -816,4 +935,5 @@ class MainWindow(QMainWindow):
             return
         row = index.row()
         frame = self.model.frames[row]
-        self.viewer.show_frame(frame, self.model.ratings.get(frame.stem))
+        self.viewer.show_frame(frame, self.model.ratings.get(frame.stem),
+                               self.answers.get(frame.stem))

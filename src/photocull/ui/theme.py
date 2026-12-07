@@ -34,6 +34,7 @@ ACCENT_HOVER = "#2a70e8"
 RATING_COLOURS = {1: "#d9534f", 2: "#e8833a", 3: "#e3c23a", 4: "#9bc53d", 5: "#4caf50"}
 STAR_EMPTY = "#5c5c5c"  # unfilled stars in the rating bar
 STAR_HOVER = "#b4b4b4"  # stars the pointer would set
+SUGGESTION_OPACITY = 0.35  # the model's stars and strip on frames the user has not rated
 
 RADIUS = 6  # controls and thumbnail tiles
 RADIUS_LARGE = 8  # panels
