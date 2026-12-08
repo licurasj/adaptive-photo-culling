@@ -196,6 +196,43 @@ def _apply(edits: list[tuple[Path, bytes]]) -> list[Path]:
     return written
 
 
+def rating_files(frame: Frame) -> list[Path]:
+    """The files that hold a frame's rating: its JPEG, and its RAW's sidecars (the default
+    sidecar when the RAW has none yet; that path does not exist until written)."""
+    files = [frame.jpeg] if frame.jpeg is not None else []
+    if frame.raw is not None:
+        files += find_sidecars(frame.raw) or [sidecar_paths(frame.raw)[0]]
+    return files
+
+
+def read_file_rating(frame: Frame, path: Path) -> int | None:
+    """The rating the app reads from one of the frame's rating files; None when it has none."""
+    if path == frame.jpeg:
+        return read_jpeg_rating(path)
+    try:
+        return _safe_rating(path.read_bytes())
+    except OSError:
+        return None
+
+
+def write_rating_to(frame: Frame, rating: int, targets: list[Path]) -> list[Path]:
+    """Set the rating in only these rating files of the frame (from rating_files); a sidecar
+    that does not exist yet is created. Like write_rating, every new content is prepared and
+    checked before any file is replaced; PartialWriteError says which files were written when a
+    later replacement fails. Returns the files written."""
+    allowed = rating_files(frame)
+    edits = []
+    for path in targets:
+        if path not in allowed:
+            raise ValueError(f"{path.name} is not a rating file of {frame.stem}")
+        if path == frame.jpeg:
+            edits.append(_jpeg_edit(path, rating))
+        else:
+            current = path.read_bytes() if path.is_file() else None
+            edits.append((path, xmp.set_rating(current, rating)))
+    return _apply(edits)
+
+
 def write_jpeg_rating(path: Path, rating: int) -> None:
     _apply([_jpeg_edit(path, rating)])
 

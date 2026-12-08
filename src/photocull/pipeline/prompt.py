@@ -1,7 +1,8 @@
 """The baseline prompt, answer schema, validation and score-to-star mapping.
 
-Baseline: the plain general prompt of the backend trial without a brief. No star meanings,
-no presets, no memory. Changing any text here changes PROMPT_SHA and so every cache key.
+Baseline: the plain general prompt of the backend trial without a brief. No star meanings.
+Memory (preset text and rules, photocull.memory) is added to the user text only when present;
+its own hash joins the cache key. Changing any text here changes PROMPT_SHA and every cache key.
 """
 from __future__ import annotations
 
@@ -33,8 +34,10 @@ DETAIL_TEXT = """Here is the part of the photo you asked for, at higher resoluti
 This is your final answer for this image: give the full JSON object again, without detail_request."""
 
 
-def user_text(image_id: str) -> str:
-    return f"{CRITERIA_TEXT}\n\nImage ID: {image_id}"
+def user_text(image_id: str, memory_text: str = "") -> str:
+    """Criteria, then memory (preset and rules; empty in the baseline), then the image ID."""
+    memory = f"\n\n{memory_text}" if memory_text else ""
+    return f"{CRITERIA_TEXT}{memory}\n\nImage ID: {image_id}"
 
 
 def retry_text(errors: list[str]) -> str:

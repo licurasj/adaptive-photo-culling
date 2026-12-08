@@ -30,7 +30,7 @@ class ImportedFrame:
     hashes: dict[str, str]  # file name -> content hash
     source_hash: str  # hash of the file the model preview is made from
     preview_path: Path | None
-    rating: int
+    rating: int  # the user's: the app's own rating (any file of the frame), else the file's
     error: str | None = None  # why a preview could not be made
 
     @property
@@ -78,7 +78,8 @@ def ensure_preview(store: Store, frame: Frame, source_hash: str,
     return dest, True
 
 
-def import_folder(store: Store, folder: Path, make_previews: bool = True) -> ImportResult:
+def import_folder(store: Store, folder: Path, make_previews: bool = True,
+                  settings: dict = PREVIEW_SETTINGS) -> ImportResult:
     result = ImportResult()
     folder_key = str(Path(folder).resolve())
     for frame in scan_folder(Path(folder)):
@@ -92,12 +93,16 @@ def import_folder(store: Store, folder: Path, make_previews: bool = True) -> Imp
         source_hash = hashes[source_path.name]
         rating = read_rating(frame).rating
         known = store.rating(source_hash)
-        if known is None or known["rating"] != rating:
+        # A rating set in the app is never replaced by what a file says: export needs it to
+        # repair files that another program or a stale copy changed.
+        if known is None or (known["origin"] == "file" and known["rating"] != rating):
             store.record_rating(source_hash, rating, "file")
-        item = ImportedFrame(frame, hashes, source_hash, None, rating)
+        order = [source_hash] + [h for h in hashes.values() if h != source_hash]
+        app = store.app_rating(order)
+        item = ImportedFrame(frame, hashes, source_hash, None, rating if app is None else app)
         if make_previews:
             try:
-                item.preview_path, made = ensure_preview(store, frame, source_hash)
+                item.preview_path, made = ensure_preview(store, frame, source_hash, settings)
                 result.previews_made += made
             except (PreviewError, OSError, ValueError) as exc:  # must not stop the import (R-9)
                 item.error = f"{type(exc).__name__}: {exc}"

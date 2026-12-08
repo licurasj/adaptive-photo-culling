@@ -8,6 +8,13 @@ records the result shown to the user. Keys and image bytes are never written.
 
 Resume: a photo with a successful assessment under the same cache key is skipped, so an
 interrupted run continues without repeating finished photos. Failed photos are tried again.
+
+Memory (T-8): the preset text and the rules that apply are added to the user text when the
+run gives a memory source; a "memory" log line per photo lists what was read. A photo the
+user has already rated and that has an answer from the same backend, model and preview size is
+kept as it is (only unreviewed photos are reassessed). Every kept or cached photo gets a
+"skipped" log line naming the answer it keeps. Preview settings (the size sent) can be changed
+per run and are logged.
 """
 from __future__ import annotations
 
@@ -21,6 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from photocull.imaging.prepare import PREVIEW_SETTINGS, prepare_crop, settings_key
+from photocull.memory.rules import MemoryContext
 from photocull.pipeline.backends import TRANSPORT_ERRORS, Reply
 from photocull.pipeline.prompt import (
     CRITERIA_TEXT,
@@ -54,6 +62,7 @@ class RunSummary:
     done: int = 0
     cached: int = 0
     failed: int = 0
+    kept_rated: int = 0  # already rated by the user and answered: not reassessed
     calls: int = 0
     results: list[dict] = field(default_factory=list)
 
@@ -67,9 +76,12 @@ def image_id_for(source_hash: str) -> str:
     return "img-" + source_hash[:10]
 
 
-def cache_key(source_hash: str, backend) -> str:
-    parts = [source_hash, settings_key(PREVIEW_SETTINGS), PROMPT_SHA, backend.name, backend.model,
+def cache_key(source_hash: str, backend, settings: dict = PREVIEW_SETTINGS,
+              memory_key: str = "") -> str:
+    parts = [source_hash, settings_key(settings), PROMPT_SHA, backend.name, backend.model,
              f"pipeline{PIPELINE_VERSION}"]
+    if memory_key:  # nothing added without memory, so baseline keys stay as they were
+        parts.append(f"memory{memory_key}")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:20]
 
 
@@ -120,8 +132,9 @@ def restore_images(body, images_by_sha: dict[str, bytes]):
 
 
 class _Run:
-    def __init__(self, store: Store, backend, run_id: str, sleep):
+    def __init__(self, store: Store, backend, run_id: str, sleep, settings: dict):
         self.store, self.backend, self.run_id, self.sleep = store, backend, run_id, sleep
+        self.settings = settings
         store.log_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = store.log_dir / f"{run_id}.jsonl"
         self.calls = 0
@@ -177,15 +190,28 @@ class _Run:
             validation_retry += 1
             history = self.backend.add_turn(history, reply.answer, retry_text(errors))
 
-    def assess(self, item: ImportedFrame, preview_row) -> dict:
+    def log_memory(self, item: ImportedFrame, memory: MemoryContext) -> dict:
+        memory_info = memory.info()
+        self.log({"kind": "memory", "run_id": self.run_id, "time": _now(),
+                  "image_id": image_id_for(item.source_hash), "file": item.frame.stem,
+                  **memory_info})
+        return memory_info
+
+    def log_skipped(self, item: ImportedFrame, why: str, assessment_id: int) -> None:
+        self.log({"kind": "skipped", "run_id": self.run_id, "time": _now(),
+                  "image_id": image_id_for(item.source_hash), "file": item.frame.stem,
+                  "why": why, "assessment_id": assessment_id})
+
+    def assess(self, item: ImportedFrame, preview_row, memory: MemoryContext) -> dict:
         image_id = image_id_for(item.source_hash)
+        memory_info = self.log_memory(item, memory)
         preview_bytes = Path(preview_row["path"]).read_bytes()
         preview = {"source": preview_row["source"], "settings": json.loads(preview_row["settings"]),
                    "size": [preview_row["width"], preview_row["height"]],
                    "bytes": len(preview_bytes), "sha256": preview_row["sha256"]}
         calls_before = self.calls
         history = self.backend.first_turn(base64.b64encode(preview_bytes).decode(),
-                                          user_text(image_id))
+                                          user_text(image_id, memory.text))
         reply, answer, errors, history = self.call(history, image_id, "first", preview)
         detail, note = None, None
         if answer and answer.get("detail_request"):
@@ -194,7 +220,7 @@ class _Run:
             if skip:
                 detail["not_sent"] = skip
         if detail and not detail.get("not_sent"):
-            crop = prepare_crop(item.frame, region_fractions(detail["region"]))
+            crop = prepare_crop(item.frame, region_fractions(detail["region"]), self.settings)
             detail["crop"] = {"size": [crop.width, crop.height], "bytes": len(crop.jpeg),
                               "sha256": hashlib.sha256(crop.jpeg).hexdigest()}
             history = self.backend.add_turn(history, reply.answer, DETAIL_TEXT,
@@ -208,11 +234,16 @@ class _Run:
                     note = "second detail request ignored; check by hand"
                 answer, reply = answer2, reply2
         result = {
-            "source_hash": item.source_hash, "cache_key": cache_key(item.source_hash, self.backend),
+            "source_hash": item.source_hash,
+            "cache_key": cache_key(item.source_hash, self.backend, self.settings, memory.key),
             "run_id": self.run_id, "backend": self.backend.name, "model": self.backend.model,
             "served_model": reply.served_model, "prompt_sha": PROMPT_SHA,
-            "preview_key": settings_key(PREVIEW_SETTINGS), "preview_source": preview_row["source"],
+            "preview_key": settings_key(self.settings), "preview_source": preview_row["source"],
             "calls": self.calls - calls_before, "log_path": str(self.log_path),
+            # what was actually sent, so a later correction does not depend on current state
+            "memory": json.dumps({k: memory_info[k] for k in ("on", "preset", "preset_text", "key")}
+                                 | {"rule_ids": [r["id"] for r in memory.rules],
+                                    "preview_sha": preview_row["sha256"]}),
         }
         if answer is None:
             result |= {"status": "failed", "error": "; ".join(errors)}
@@ -227,31 +258,51 @@ class _Run:
 
 
 def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id: str | None = None,
-                  on_result=None, sleep=time.sleep) -> RunSummary:
-    """Assess each frame that has no successful answer under the current cache key."""
+                  on_result=None, sleep=time.sleep, memory=None,
+                  settings: dict = PREVIEW_SETTINGS) -> RunSummary:
+    """Assess each frame that has no successful answer under the current cache key.
+
+    memory: None (baseline: nothing added) or a callable returning the MemoryContext for the
+    next photo; it is asked again per photo, so rules saved during a run apply to later photos.
+    settings: the model preview settings (the frames must be imported with the same)."""
     run_id = run_id or (f"{backend.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-"
                         f"{uuid.uuid4().hex[:6]}")
-    run = _Run(store, backend, run_id, sleep)
+    run = _Run(store, backend, run_id, sleep, settings)
     summary = RunSummary(run_id, run.log_path)
+    first = memory() if memory else MemoryContext()
     run.log({"kind": "run", "run_id": run_id, "time": _now(), "backend": backend.name,
              "model": backend.model, "settings": backend.settings, "prompt_sha": PROMPT_SHA,
-             "system_text": SYSTEM_TEXT, "criteria_text": CRITERIA_TEXT, "frames": len(frames)})
+             "system_text": SYSTEM_TEXT, "criteria_text": CRITERIA_TEXT, "frames": len(frames),
+             "preview_settings": settings, "memory_on": first.on, "preset": first.preset_name,
+             "preset_text": first.preset_text})
+    preview_key = settings_key(settings)
     for item in frames:
-        if store.assessment_for_cache_key(cache_key(item.source_hash, backend)):
-            summary.cached += 1
+        kept = (store.ok_assessment(item.source_hash, backend.name, backend.model, preview_key,
+                                    PROMPT_SHA)
+                if item.rating != 0 else None)
+        if kept is not None:
+            summary.kept_rated += 1  # reviewed: its answer and rating are left alone
+            run.log_skipped(item, "kept_rated", kept["id"])
             continue
-        row = store.preview(item.source_hash, settings_key(PREVIEW_SETTINGS))
+        context = memory() if memory else MemoryContext()
+        key = cache_key(item.source_hash, backend, settings, context.key)
+        cached = store.assessment_for_cache_key(key)
+        if cached is not None:
+            summary.cached += 1
+            run.log_skipped(item, "cached", cached["id"])
+            continue
+        row = store.preview(item.source_hash, preview_key)
         if row is None or not Path(row["path"]).exists():
-            result = {"source_hash": item.source_hash,
-                      "cache_key": cache_key(item.source_hash, backend), "run_id": run_id,
+            run.log_memory(item, context)
+            result = {"source_hash": item.source_hash, "cache_key": key, "run_id": run_id,
                       "backend": backend.name, "model": backend.model, "prompt_sha": PROMPT_SHA,
-                      "preview_key": settings_key(PREVIEW_SETTINGS), "preview_source": "none",
+                      "preview_key": preview_key, "preview_source": "none",
                       "status": "failed", "calls": 0, "log_path": str(run.log_path),
                       "error": f"no preview: {item.error or 'not prepared'}"}
             store.record_assessment(**result)
             run.log({"kind": "result", "time": _now(), "file": item.frame.stem, **result})
         else:
-            result = run.assess(item, row)
+            result = run.assess(item, row, context)
         summary.results.append(result)
         if result["status"] == "ok":
             summary.done += 1

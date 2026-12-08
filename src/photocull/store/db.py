@@ -1,4 +1,4 @@
-"""The app's SQLite store: file identities, previews, ratings seen, model assessments.
+"""The app's SQLite store: file identities, previews, ratings seen, model assessments, memory.
 
 One central database in the app data folder (never inside code/ or a photo folder).
 Photograph files are found again by content hash (store.identity), so moved or renamed
@@ -14,10 +14,11 @@ import os
 import sqlite3
 import sys
 import threading
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 4  # 3: rule state 'deleted' and 'deleted' events; 4: corrections.previous_stars
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
@@ -72,10 +73,88 @@ CREATE TABLE IF NOT EXISTS assessments (
     detail_request TEXT,             -- JSON, or NULL
     error TEXT,
     calls INTEGER NOT NULL,          -- model calls made for this answer (retries and detail included)
-    log_path TEXT NOT NULL           -- the JSONL call log holding every call's full text
+    log_path TEXT NOT NULL,          -- the JSONL call log holding every call's full text
+    memory TEXT                      -- JSON: memory on/off, preset, rule ids sent (NULL before T-8)
 );
 CREATE INDEX IF NOT EXISTS assessments_source ON assessments (source_hash);
 CREATE INDEX IF NOT EXISTS assessments_cache ON assessments (cache_key);
+
+-- Memory (T-8). A correction is the user rating a frame differently from the model's stars.
+-- It keeps everything a later learning pass needs. Corrections and their events are only ever
+-- inserted, never updated or deleted (Lucas, 2026-12-07). A reason makes the correction's rule.
+CREATE TABLE IF NOT EXISTS corrections (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    source_hash TEXT NOT NULL,
+    folder TEXT NOT NULL,            -- the project: the opened folder, resolved
+    file TEXT NOT NULL,              -- frame name without extension
+    assessment_id INTEGER,           -- the model answer that was corrected
+    preview_sha TEXT,                -- what the model saw
+    model_score INTEGER,
+    model_stars INTEGER,
+    model_reason TEXT,
+    run_id TEXT,
+    prompt_sha TEXT,
+    memory TEXT,                     -- JSON from that assessment: preset and rule ids in effect
+    preset_name TEXT,                -- preset of the folder when corrected
+    preset_text TEXT,
+    user_stars INTEGER NOT NULL,
+    previous_stars INTEGER           -- the user's rating just before this change (0 unrated);
+                                     -- NULL in stores before version 4
+);
+CREATE INDEX IF NOT EXISTS corrections_source ON corrections (source_hash);
+
+-- Append-only, like corrections: what the user did with a correction afterwards, in order.
+-- A reason is kept exactly as typed, also when a later one-off withdraws it.
+CREATE TABLE IF NOT EXISTS correction_events (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    correction_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,              -- 'reason', 'one_off', 'one_off_cleared' or 'deleted'
+    text TEXT,                       -- the reason as typed; for 'one_off' an unsaved draft
+    scope TEXT,                      -- scope of the reason or draft
+    rule_id INTEGER                  -- the correction's rule this step made, changed or switched
+);
+CREATE INDEX IF NOT EXISTS correction_events_corr ON correction_events (correction_id);
+
+-- The database itself refuses changes to the history, whatever code runs against it. An
+-- INSERT OR REPLACE deletes the old row first: with recursive_triggers on (set on every
+-- connection) the delete trigger refuses that too.
+CREATE TRIGGER IF NOT EXISTS corrections_no_update BEFORE UPDATE ON corrections
+BEGIN SELECT RAISE(ABORT, 'corrections are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS corrections_no_delete BEFORE DELETE ON corrections
+BEGIN SELECT RAISE(ABORT, 'corrections are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS correction_events_no_update BEFORE UPDATE ON correction_events
+BEGIN SELECT RAISE(ABORT, 'correction events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS correction_events_no_delete BEFORE DELETE ON correction_events
+BEGIN SELECT RAISE(ABORT, 'correction events are append-only'); END;
+
+CREATE TABLE IF NOT EXISTS rules (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    text TEXT NOT NULL,              -- the user's latest reason for the correction, as typed
+    scope TEXT NOT NULL,             -- 'project' or 'preset'
+    scope_key TEXT NOT NULL,         -- folder (project) or preset name
+    correction_id INTEGER NOT NULL,  -- one rule per correction (rating change)
+    source_hash TEXT NOT NULL,       -- photo the rule came from
+    version INTEGER NOT NULL,        -- 1, plus one for each change of its text or scope
+    replaces INTEGER,                -- stores before 2026-12-07 only: older rule it replaced
+    state TEXT NOT NULL,             -- 'active', 'withdrawn' (off) or 'deleted' (never sent
+                                     -- again); older stores: 'replaced', and 'removed' (off) with
+                                     -- an unused removals table from a build of 2026-12-07
+    changed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS rules_scope ON rules (scope, scope_key, state);
+
+CREATE TABLE IF NOT EXISTS presets (
+    name TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS folder_presets (
+    folder TEXT PRIMARY KEY,
+    preset TEXT NOT NULL
+);
 """
 
 
@@ -100,19 +179,68 @@ class Store:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.preview_dir = self.data_dir / "previews"
         self.log_dir = self.data_dir / "logs"
-        self._lock = threading.Lock()
+        self.memory_log_dir = self.data_dir / "memory-log"  # not logs/: those are run logs only
+        self._lock = threading.RLock()
+        self._in_transaction = 0  # only read or changed while holding the lock
+        self._after_commit: list = []  # callables run once the open transaction has committed
         self._db = sqlite3.connect(self.data_dir / "photocull.sqlite3", check_same_thread=False)
         self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA recursive_triggers = ON")  # see the append-only triggers
         with self._db:
             self._db.executescript(_SCHEMA)
+            columns = {r[1] for r in self._db.execute("PRAGMA table_info(assessments)")}
+            if "memory" not in columns:  # store made before T-8
+                self._db.execute("ALTER TABLE assessments ADD COLUMN memory TEXT")
+            columns = {r[1] for r in self._db.execute("PRAGMA table_info(corrections)")}
+            if "previous_stars" not in columns:  # store made before version 4
+                self._db.execute("ALTER TABLE corrections ADD COLUMN previous_stars INTEGER")
             self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
         self._db.close()
 
     def execute(self, sql: str, params=()) -> list[sqlite3.Row]:
-        with self._lock, self._db:
-            return self._db.execute(sql, params).fetchall()
+        with self._lock:
+            if self._in_transaction:  # part of the open transaction; committed at its end
+                return self._db.execute(sql, params).fetchall()
+            with self._db:
+                return self._db.execute(sql, params).fetchall()
+
+    @contextmanager
+    def transaction(self):
+        """One SQLite transaction holding the store lock: every execute inside it commits
+        together at the end, or not at all. Nested use joins the outer transaction."""
+        with self._lock:
+            if self._in_transaction:
+                self._in_transaction += 1
+                try:
+                    yield self._db
+                finally:
+                    self._in_transaction -= 1
+                return
+            self._in_transaction = 1
+            self._after_commit = []
+            try:
+                with self._db:
+                    self._db.execute("BEGIN IMMEDIATE")
+                    yield self._db
+            except BaseException:
+                self._after_commit = []  # rolled back: what it would have logged is dropped
+                raise
+            finally:
+                self._in_transaction = 0
+            done, self._after_commit = self._after_commit, []
+            for action in done:
+                action()
+
+    def after_commit(self, action) -> None:
+        """Run action once the open transaction has committed (never if it rolls back);
+        outside a transaction, at once. Used for audit logs, so they list only what was kept."""
+        with self._lock:
+            if self._in_transaction:
+                self._after_commit.append(action)
+                return
+        action()
 
     # ---- files ----
     def cached_hash(self, folder: str, name: str, size: int, mtime_ns: int) -> str | None:
@@ -175,16 +303,23 @@ class Store:
         rows = self.execute("SELECT * FROM ratings WHERE source_hash=?", (source_hash,))
         return rows[0] if rows else None
 
+    def app_rating(self, source_hashes) -> int | None:
+        """The rating set in the app for a frame, by any of its files (the first hash given
+        wins, so give the preview source first); None when the app never rated it."""
+        for source_hash in source_hashes:
+            row = self.rating(source_hash)
+            if row is not None and row["origin"] == "app":
+                return row["rating"]
+        return None
+
     # ---- assessments ----
     def record_assessment(self, **fields) -> int:
         fields.setdefault("created_at", now())
         names = ", ".join(fields)
         marks = ", ".join("?" for _ in fields)
-        with self._lock, self._db:
-            cur = self._db.execute(
-                f"INSERT INTO assessments ({names}) VALUES ({marks})", tuple(fields.values())
-            )
-            return cur.lastrowid
+        rows = self.execute(f"INSERT INTO assessments ({names}) VALUES ({marks}) RETURNING id",
+                            tuple(fields.values()))
+        return rows[0]["id"]
 
     def assessment_for_cache_key(self, cache_key: str) -> sqlite3.Row | None:
         """The latest successful assessment with this cache key (a cache hit), or None."""
@@ -204,3 +339,48 @@ class Store:
             if rows:
                 return rows[0]
         return None
+
+    def latest_ok_assessment(self, source_hashes) -> sqlite3.Row | None:
+        """Newest successful assessment for any of these files (by time of recording, whichever
+        file it was made from), or None."""
+        hashes = list(source_hashes)
+        if not hashes:
+            return None
+        rows = self.execute(
+            f"SELECT * FROM assessments WHERE status='ok' AND source_hash IN "
+            f"({', '.join('?' for _ in hashes)}) ORDER BY id DESC LIMIT 1", tuple(hashes))
+        return rows[0] if rows else None
+
+    def assessment(self, assessment_id: int) -> sqlite3.Row | None:
+        rows = self.execute("SELECT * FROM assessments WHERE id=?", (assessment_id,))
+        return rows[0] if rows else None
+
+    def ok_assessment(self, source_hash: str, backend: str, model: str,
+                      preview_key: str, prompt_sha: str) -> sqlite3.Row | None:
+        """Latest successful answer for this file from this backend, model, preview size and
+        prompt version (under any prompt memory), or None."""
+        rows = self.execute(
+            "SELECT * FROM assessments WHERE source_hash=? AND status='ok' AND backend=? AND "
+            "model=? AND preview_key=? AND prompt_sha=? ORDER BY id DESC LIMIT 1",
+            (source_hash, backend, model, preview_key, prompt_sha))
+        return rows[0] if rows else None
+
+    # ---- presets ----
+    def set_preset(self, name: str, text: str) -> None:
+        self.execute(
+            "INSERT INTO presets VALUES (?,?,?) ON CONFLICT (name) DO UPDATE SET "
+            "text=excluded.text, updated_at=excluded.updated_at", (name, text, now()))
+
+    def preset_text(self, name: str) -> str | None:
+        rows = self.execute("SELECT text FROM presets WHERE name=?", (name,))
+        return rows[0]["text"] if rows else None
+
+    def use_preset(self, folder: str, name: str | None) -> None:
+        if name is None:
+            self.execute("DELETE FROM folder_presets WHERE folder=?", (folder,))
+        else:
+            self.execute("INSERT OR REPLACE INTO folder_presets VALUES (?,?)", (folder, name))
+
+    def folder_preset(self, folder: str) -> str | None:
+        rows = self.execute("SELECT preset FROM folder_presets WHERE folder=?", (folder,))
+        return rows[0]["preset"] if rows else None

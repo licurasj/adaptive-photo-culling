@@ -155,8 +155,10 @@ def test_log_holds_full_text_and_rebuilds_the_call(store, frames):
     backend = FakeBackend(ok())
     summary = assess_frames(store, frames[:1], backend)
     lines = log_lines(summary)
-    assert [line["kind"] for line in lines] == ["run", "call", "result"]
-    call = lines[1]
+    # a "memory" line before the calls says what memory added (nothing here: baseline)
+    assert [line["kind"] for line in lines] == ["run", "memory", "call", "result"]
+    assert lines[1]["on"] is False and lines[1]["rules_read"] == []
+    call = lines[2]
     assert call["request"]["messages"][0]["content"] == SYSTEM_TEXT
     assert "Criteria:" in call["request"]["messages"][1]["content"]
     assert call["raw_response"] and call["answer_text"]

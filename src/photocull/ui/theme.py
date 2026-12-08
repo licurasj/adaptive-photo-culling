@@ -5,6 +5,8 @@ Dark gray surfaces, moderate corner rounding and a single blue accent for select
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
@@ -36,9 +38,19 @@ STAR_EMPTY = "#5c5c5c"  # unfilled stars in the rating bar
 STAR_HOVER = "#b4b4b4"  # stars the pointer would set
 SUGGESTION_OPACITY = 0.35  # the model's stars and strip on frames the user has not rated
 
+# The small rule switch on each line of a photo's change history: grays only, so the accent
+# stays for selection and focus.
+SWITCH_ON = TEXT_DIM
+SWITCH_ON_HOVER = STAR_HOVER
+SWITCH_OFF = CONTROL_HOVER
+SWITCH_OFF_HOVER = STAR_EMPTY
+
 RADIUS = 6  # controls and thumbnail tiles
 RADIUS_LARGE = 8  # panels
 SPACE = 8
+
+# A plain arrow in the sort box, without the native button frame around it.
+ARROW_DOWN = (Path(__file__).with_name("arrow-down.svg")).as_posix()
 
 STYLESHEET = f"""
 QMainWindow, QDialog, QMessageBox {{ background: {WINDOW}; }}
@@ -69,12 +81,32 @@ QComboBox {{
     background: {CONTROL}; color: {TEXT};
     border: 1px solid {BORDER}; border-radius: {RADIUS}px;
     padding: 4px 10px; min-height: 18px;
+    combobox-popup: 0;  /* a list under the box, not the menu panel over it */
 }}
 QComboBox:hover {{ background: {CONTROL_HOVER}; }}
-QComboBox QAbstractItemView {{
-    background: {CONTROL}; color: {TEXT}; border: 1px solid {BORDER};
-    selection-background-color: {ACCENT}; selection-color: {TEXT_ON_ACCENT}; outline: 0;
+QComboBox::drop-down {{ border: none; background: transparent; width: 22px; }}
+QComboBox::down-arrow {{ image: url({ARROW_DOWN}); width: 10px; height: 6px; }}
+QLineEdit {{
+    background: {WELL}; color: {TEXT};
+    border: 1px solid {BORDER}; border-radius: {RADIUS}px;
+    padding: 4px 8px; min-height: 18px;
 }}
+QLineEdit:hover {{ border-color: {STAR_HOVER}; }}
+QLineEdit:focus {{ border-color: {ACCENT}; }}
+QLineEdit:disabled {{ color: {TEXT_DIM}; background: {WINDOW}; }}
+QComboBoxPrivateContainer {{ background: transparent; border: none; margin: 0; padding: 0; }}
+QListView#comboPopup {{
+    background: {CONTROL}; color: {TEXT};
+    border: 1px solid {BORDER}; border-radius: {RADIUS}px;
+    padding: {SPACE // 2}px; outline: 0;
+}}
+QListView#comboPopup::item {{
+    color: {TEXT}; border: none; border-radius: 4px; padding: 4px 8px; min-height: 18px;
+}}
+QListView#comboPopup::item:hover {{ background: {CONTROL_HOVER}; }}
+QListView#comboPopup::item:selected {{ background: {ACCENT}; color: {TEXT_ON_ACCENT}; }}
+QWidget#correctionHistory QLabel {{ color: {TEXT_DIM}; }}
+QLabel#historyDim {{ color: {TEXT_DIM}; }}
 
 QListView {{
     background: {WELL}; border: 1px solid {CANVAS}; border-radius: {RADIUS_LARGE}px;
