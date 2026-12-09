@@ -28,7 +28,21 @@ CRITERIA_TEXT = """Criteria:
 1. Technical: focus on the main subject, exposure, motion blur that was not intended.
 2. Composition: framing, horizon, distracting elements at the edges.
 3. Moment and content: expression, gesture, light, what the picture shows.
-Intentional softness, fog or blur that serves the picture is not a fault."""
+Intentional softness, fog or blur that serves the picture is not a fault.
+What the score means to this photographer:
+- 0 to 19: cannot be used and cannot be improved. A straight cut.
+- 20 to 39: just better than that. May be usable after heavy edits or where the whole frame is not
+  needed. May have a large defect such as a reflection or something blocking the view, but is not useless.
+- 40 to 59: an OK image, not bad, nothing stands out. May need fixes, and even fixed it is unlikely
+  to be stunning.
+- 60 to 79: good. Worth posting on social media after editing, but not a representative piece.
+- 80 to 100: amazing. Good enough to send to a top magazine or to represent the photographer.
+Out of focus or camera shake: a photo that is out of focus or blurred by camera shake scores 0 to
+19 for the most part, even when composition and everything else are perfect, because blur cannot
+be recovered. The exception is blur that is intentional: for example movement used to keep one
+thing sharp while the rest blurs, or to make interesting shapes and blurs.
+Easy edits: judge the photo with small edits in mind (a simple crop, straightening, small colour and
+curve changes), not only on how the file looks now."""
 
 DETAIL_TEXT = """Here is the part of the photo you asked for, at higher resolution.
 This is your final answer for this image: give the full JSON object again, without detail_request."""

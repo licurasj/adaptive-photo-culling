@@ -470,15 +470,52 @@ def test_database_refuses_changes_to_the_history(store, folder):
 
 def test_baseline_prompt_is_fixed():
     """Review C-n1: fixed literals, not the live constants, so a change cannot pass unseen."""
-    assert PROMPT_SHA == "ddd482e9d757a4a2"
+    assert PROMPT_SHA == "6999cf56d054a3d0"
     assert user_text("img-0000000000") == (
         "Criteria:\n"
         "1. Technical: focus on the main subject, exposure, motion blur that was not intended.\n"
         "2. Composition: framing, horizon, distracting elements at the edges.\n"
         "3. Moment and content: expression, gesture, light, what the picture shows.\n"
         "Intentional softness, fog or blur that serves the picture is not a fault.\n"
+        "What the score means to this photographer:\n"
+        "- 0 to 19: cannot be used and cannot be improved. A straight cut.\n"
+        "- 20 to 39: just better than that. May be usable after heavy edits or where the whole"
+        " frame is not\n"
+        "  needed. May have a large defect such as a reflection or something blocking the view,"
+        " but is not useless.\n"
+        "- 40 to 59: an OK image, not bad, nothing stands out. May need fixes, and even fixed it"
+        " is unlikely\n"
+        "  to be stunning.\n"
+        "- 60 to 79: good. Worth posting on social media after editing, but not a representative"
+        " piece.\n"
+        "- 80 to 100: amazing. Good enough to send to a top magazine or to represent the"
+        " photographer.\n"
+        "Out of focus or camera shake: a photo that is out of focus or blurred by camera shake"
+        " scores 0 to\n"
+        "19 for the most part, even when composition and everything else are perfect, because"
+        " blur cannot\n"
+        "be recovered. The exception is blur that is intentional: for example movement used to"
+        " keep one\n"
+        "thing sharp while the rest blurs, or to make interesting shapes and blurs.\n"
+        "Easy edits: judge the photo with small edits in mind (a simple crop, straightening,"
+        " small colour and\n"
+        "curve changes), not only on how the file looks now.\n"
         "\n"
         "Image ID: img-0000000000")
+
+
+def test_tuned_prompt_keeps_old_criteria_and_order():
+    """Experiment 1: the old five lines lead unchanged; criteria, then memory, then image ID."""
+    old = ("Criteria:\n"
+           "1. Technical: focus on the main subject, exposure, motion blur that was not intended.\n"
+           "2. Composition: framing, horizon, distracting elements at the edges.\n"
+           "3. Moment and content: expression, gesture, light, what the picture shows.\n"
+           "Intentional softness, fog or blur that serves the picture is not a fault.\n")
+    assert CRITERIA_TEXT.startswith(old)
+    assert user_text("img-1", "Preset (x): y") == (
+        f"{CRITERIA_TEXT}\n\nPreset (x): y\n\nImage ID: img-1")
+    assert PROMPT_SHA != "ddd482e9d757a4a2"
+    assert len(PROMPT_SHA) == 16 and all(c in "0123456789abcdef" for c in PROMPT_SHA)
 
 
 def test_rule_change_is_one_transaction(store, folder, monkeypatch):
