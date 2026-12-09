@@ -17,6 +17,7 @@ import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import quote
 
 SCHEMA_VERSION = 4  # 3: rule state 'deleted' and 'deleted' events; 4: corrections.previous_stars
 
@@ -110,7 +111,8 @@ CREATE TABLE IF NOT EXISTS correction_events (
     id INTEGER PRIMARY KEY,
     created_at TEXT NOT NULL,
     correction_id INTEGER NOT NULL,
-    kind TEXT NOT NULL,              -- 'reason', 'one_off', 'one_off_cleared' or 'deleted'
+    kind TEXT NOT NULL,              -- 'reason', 'applies_to' (a tick change), 'one_off',
+                                     -- 'one_off_cleared' or 'deleted'
     text TEXT,                       -- the reason as typed; for 'one_off' an unsaved draft
     scope TEXT,                      -- scope of the reason or draft
     rule_id INTEGER                  -- the correction's rule this step made, changed or switched
@@ -146,6 +148,64 @@ CREATE TABLE IF NOT EXISTS rules (
 );
 CREATE INDEX IF NOT EXISTS rules_scope ON rules (scope, scope_key, state);
 
+-- Memory housekeeping (T-19, experimental, photocull.memory.housekeeping): compiled versions
+-- per scope. Both tables are append-only; the active version of a scope is the one named by its
+-- latest event. Added without a schema version change: new tables only, nothing else changes.
+CREATE TABLE IF NOT EXISTS compiled_memory (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    scope TEXT NOT NULL,             -- 'project' or 'preset'
+    scope_key TEXT NOT NULL,         -- folder (project) or preset name
+    status TEXT NOT NULL,            -- 'ok', 'failed' or 'superseded' (both kept, never active)
+    input TEXT NOT NULL,             -- the user text sent (the system text is fixed by prompt_sha)
+    raw_answers TEXT NOT NULL,       -- JSON list: every raw answer, the retry's included
+    output TEXT,                     -- JSON: the validated rules, notes and changes
+    rendered TEXT,                   -- the text the assessing model gets, made by app code
+    correction_ids TEXT NOT NULL,    -- JSON list: corrections in the input
+    excluded_ids TEXT NOT NULL,      -- JSON list: left out (rule switched off or deleted)
+    backend TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_sha TEXT NOT NULL,        -- housekeeping prompt version
+    calls INTEGER NOT NULL,
+    error TEXT,
+    log_path TEXT NOT NULL           -- memory-log/housekeeping-calls.jsonl
+);
+CREATE TABLE IF NOT EXISTS compiled_memory_events (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    kind TEXT NOT NULL,              -- 'compiled' (a new version made active) or 'restored'
+    version_id INTEGER NOT NULL,     -- active from this event on
+    previous_id INTEGER              -- active before it, if any
+);
+CREATE INDEX IF NOT EXISTS compiled_memory_events_scope
+    ON compiled_memory_events (scope, scope_key);
+CREATE TRIGGER IF NOT EXISTS compiled_memory_no_update BEFORE UPDATE ON compiled_memory
+BEGIN SELECT RAISE(ABORT, 'compiled memory is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS compiled_memory_no_delete BEFORE DELETE ON compiled_memory
+BEGIN SELECT RAISE(ABORT, 'compiled memory is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS compiled_memory_events_no_update BEFORE UPDATE
+    ON compiled_memory_events
+BEGIN SELECT RAISE(ABORT, 'compiled memory events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS compiled_memory_events_no_delete BEFORE DELETE
+    ON compiled_memory_events
+BEGIN SELECT RAISE(ABORT, 'compiled memory events are append-only'); END;
+
+-- The photo a correction is about (T-19, final review 3, L3): the content hashes of all files
+-- of its frame when the correction was made (as the caller gives them; the viewer puts the
+-- preview source first; the corrected file's hash is always among them). Read only by
+-- housekeeping to group a photo's corrections; corrections made before it have no row. A new
+-- table, so plain memory and the corrections rows stay as they were; append-only.
+CREATE TABLE IF NOT EXISTS correction_frames (
+    correction_id INTEGER PRIMARY KEY,
+    hashes TEXT NOT NULL             -- JSON list of content hashes
+);
+CREATE TRIGGER IF NOT EXISTS correction_frames_no_update BEFORE UPDATE ON correction_frames
+BEGIN SELECT RAISE(ABORT, 'correction frames are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS correction_frames_no_delete BEFORE DELETE ON correction_frames
+BEGIN SELECT RAISE(ABORT, 'correction frames are append-only'); END;
+
 CREATE TABLE IF NOT EXISTS presets (
     name TEXT PRIMARY KEY,
     text TEXT NOT NULL,
@@ -174,15 +234,32 @@ def default_data_dir() -> Path:
 class Store:
     """Thin access layer over the SQLite file. Safe to share between threads."""
 
-    def __init__(self, data_dir: Path | None = None):
+    def __init__(self, data_dir: Path | None = None, read_only: bool = False):
+        """read_only (T-19 U11, K5): open an existing store only to look, without creating
+        the folder, running the schema step or writing anything; reads of tables the store
+        does not have, or a missing store file, raise sqlite3.OperationalError."""
         self.data_dir = Path(data_dir) if data_dir else default_data_dir()
-        self.data_dir.mkdir(parents=True, exist_ok=True)
         self.preview_dir = self.data_dir / "previews"
         self.log_dir = self.data_dir / "logs"
         self.memory_log_dir = self.data_dir / "memory-log"  # not logs/: those are run logs only
         self._lock = threading.RLock()
         self._in_transaction = 0  # only read or changed while holding the lock
         self._after_commit: list = []  # callables run once the open transaction has committed
+        if read_only:
+            # mode=ro, so SQLite writes nothing at all, not even crash recovery (a hot journal
+            # is refused, which reads as "no"). The URI is built by hand: Path.as_uri() puts a
+            # network host (\\server\share) in the authority, which SQLite refuses; four slashes
+            # keep it in the path. Spaces, # and ? are percent-encoded.
+            path = (self.data_dir / "photocull.sqlite3").resolve()
+            if not path.is_file():
+                raise sqlite3.OperationalError(f"no store at {path}")
+            posix = path.as_posix()
+            uri = ("file:" + ("//" if posix.startswith("//") else "/")
+                   + quote(posix, safe="/:") + "?mode=ro")
+            self._db = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            self._db.row_factory = sqlite3.Row
+            return
+        self.data_dir.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(self.data_dir / "photocull.sqlite3", check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA recursive_triggers = ON")  # see the append-only triggers

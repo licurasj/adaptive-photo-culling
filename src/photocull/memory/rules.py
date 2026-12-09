@@ -13,12 +13,20 @@ Baseline version, kept plain on purpose (PROJECT "Memory plan across the project
   folder's preset. A photo corrected several times can have several active rules, one per change
   (Lucas, 2026-12-07). Editing the reason of the same correction updates its rule in place: same
   rule, new text or scope, version one higher.
+- Where a reason applies (T-19 U8, Lucas 2026-12-08): two ticks in the correction bar, this
+  folder and the preset, stored with the reason as applies_to 'both' (the default), 'folder'
+  or 'preset' in correction_events.scope. Plain memory keeps two rule scopes: both and folder
+  only make a project rule (the dropdown's "This folder"), preset only a preset rule. Rows from
+  before U8 hold 'project' (read as both) or 'preset' (preset only). The housekeeping compile
+  (photocull.memory.housekeeping) reads applies_to for which levels learn from the reason.
+  A tick-only change of a saved reason (T-19 U9, Lucas 2026-12-08) is an 'applies_to' event
+  without text: the reason keeps its one wording and takes the new tick (set_applies_to).
 - A one-off correction ("not this time") keeps the rating and switches the correction's rule off
   (withdrawn). Undoing the one-off switches the same rule on again, with the latest text typed
   for it, saved or still a draft when the one-off was set. Without any text there is no rule.
 - Append-only history: every rating that differs is a new correction record and every later step
-  (each reason as typed, one-off, one-off undone) a new event; nothing is updated or merged, so a
-  photo corrected back and forth keeps the whole sequence in the user's words. The same rating
+  (each reason as typed, a tick change, one-off, one-off undone) a new event; nothing is updated
+  or merged, so a photo corrected back and forth keeps the whole sequence in the user's words. The same rating
   given again for the same answer is the same correction, not a new one. Only the rules table,
   derived from that history, is changed in place. Stores from before this model may hold rules
   marked 'replaced': they are not active and are left as they are.
@@ -29,7 +37,8 @@ Baseline version, kept plain on purpose (PROJECT "Memory plan across the project
   be deleted (delete_rule): rule
   state 'deleted' plus a 'deleted' event; it is never sent again and cannot be switched on. The
   correction and its events, the reason text included, stay. A new reason given later for the
-  same change makes a new rule. Stores from the first build of this day may hold rules in state
+  same change makes a new rule; so does a draft kept by a later "not this time" when it is
+  undone (U10). Stores from the first build of this day may hold rules in state
   'removed' (and an unused removals table): those rules count as off.
 - A photo is all files of its frame: history, the latest correction and Clear's switch-off
   look at every file's hash (a RAW rated before its JPEG appeared keeps its history).
@@ -52,6 +61,36 @@ from pathlib import Path
 
 from photocull.store.db import Store, now
 
+APPLIES_TO = ("both", "folder", "preset")
+OLD_APPLIES_TO = {"project": "both"}  # correction_events.scope saved before T-19 U8
+# the two ticks in words, as the correction bar and `memory corrections` show them (U9)
+APPLIES_WORDS = {"both": "folder + preset", "folder": "this folder only",
+                 "preset": "the preset only"}
+
+
+def applies_to_value(value: str | None) -> str:
+    """The stored where-it-applies value: both, folder or preset; None is the default (both),
+    'project' (rows and callers from before U8) reads as both."""
+    value = OLD_APPLIES_TO.get(value, value) if value is not None else "both"
+    if value not in APPLIES_TO:
+        raise ValueError(f"applies_to must be one of {APPLIES_TO}, got {value!r}")
+    return value
+
+
+def applies_to_words(value: str | None) -> str:
+    """A stored where-it-applies value in words, old values included; an unknown value as
+    stored."""
+    try:
+        return APPLIES_WORDS[applies_to_value(value)]
+    except ValueError:
+        return str(value)
+
+
+def _rule_scope(applies_to: str | None) -> str:
+    """The plain-memory rule scope for a where-it-applies value."""
+    return "preset" if applies_to == "preset" else "project"
+
+
 RULES_HEADER = ("The photographer's rules from earlier corrections, oldest first. "
                 "If two rules disagree, follow the newer one.")
 WRITES_LOG = "memory-writes.jsonl"
@@ -69,6 +108,10 @@ class MemoryContext:
     preset_name: str | None = None
     preset_text: str | None = None
     rules: list[dict] = field(default_factory=list)  # id, text, created_at, scope, version
+    # Compiled mode (T-19, photocull.memory.housekeeping): mode 'compiled' and the compiled
+    # versions sent (id, scope, scope_key, text); off and on leave both empty.
+    mode: str | None = None
+    compiled: list[dict] = field(default_factory=list)
 
     @property
     def text(self) -> str:
@@ -78,18 +121,36 @@ class MemoryContext:
         if self.rules:
             parts.append(RULES_HEADER + "\n" + "\n".join(
                 f"- {r['created_at'][:10]}: {r['text']}" for r in self.rules))
+        parts += [c["text"] for c in self.compiled if c["text"]]
         return "\n\n".join(parts)
 
     @property
     def key(self) -> str:
-        """Part of the cache key: empty when nothing is added, so baseline keys are unchanged."""
+        """Part of the cache key: empty when nothing is added, so baseline keys are unchanged.
+        In compiled mode never empty and never equal to an off/on key."""
         text = self.text
+        if self.mode == "compiled":
+            return hashlib.sha256(("compiled\n" + text).encode()).hexdigest()[:12]
         return hashlib.sha256(text.encode()).hexdigest()[:12] if text else ""
+
+    @property
+    def mode_name(self) -> str:
+        return self.mode or ("on" if self.on else "off")
+
+    def compiled_info(self) -> dict:
+        """Compiled mode only (empty otherwise, so off/on records stay as they were).
+        compiled_versions: [{"scope": "preset" or "project", "id": N}] in the order sent; a
+        level with no version is left out (T-19 U8, review W2)."""
+        if self.mode != "compiled":
+            return {}
+        return {"mode": "compiled", "compiled_versions": [
+            {"scope": c["scope"], "id": c["id"]} for c in self.compiled if c["id"] is not None]}
 
     def info(self) -> dict:
         """For the call log and the assessment record."""
         return {"on": self.on, "preset": self.preset_name, "preset_text": self.preset_text,
-                "rules_read": [dict(r) for r in self.rules], "key": self.key}
+                "rules_read": [dict(r) for r in self.rules], "key": self.key,
+                **self.compiled_info()}
 
 
 def active_rules(store: Store, folder: str, preset: str | None) -> list[dict]:
@@ -283,6 +344,10 @@ def record_correction(store: Store, *, source_hash: str, folder, file: str, user
         correction_id = store.execute(f"INSERT INTO corrections ({names}) VALUES "
                                       f"({', '.join('?' for _ in fields)}) RETURNING id",
                                       tuple(fields.values()))[0]["id"]
+        # which photo this is, as its files are now (final review 3, L3): read only by
+        # housekeeping; the correction row and its log line stay as in plain memory
+        store.execute("INSERT INTO correction_frames (correction_id, hashes) VALUES (?, ?)",
+                      (correction_id, json.dumps(list(dict.fromkeys([*hashes, source_hash])))))
         _log(store, [{"action": "correction", "correction_id": correction_id} | fields])
     return correction_id
 
@@ -314,33 +379,60 @@ def _rule_of(store: Store, correction_id: int) -> dict | None:
 def _state(store: Store, corr: dict) -> dict:
     """Adds the current state derived from the events and the rule: one_off, rule_id,
     rule_state, rule_version, text (the rule's text, else the latest text typed), reason (text,
-    None while one-off), scope, and state: 'active', 'off' (one-off), 'deleted' (text and
-    reason None from then on, until a new reason) or '' (no rule)."""
+    None while one-off), scope (the rule scope: 'project' or 'preset'), applies_to ('both',
+    'folder', 'preset'; None without any text; see the module text), and state: 'active',
+    'off' (one-off), 'deleted' (text and reason None from then on, until a new reason or a one-off) or ''
+    (no rule)."""
     corr["events"] = events(store, corr["id"])
     corr["one_off"], text, scope, deleted = 0, None, None, False
+    applies, reopened = None, False
+    # The rule's own text and tick, as the events made them (final review 3, L1): a reason or
+    # a tick change sets both; an undo whose latest text differs from the rule's text gives the
+    # rule that text with its tick (the draft won); a draft alone changes neither.
+    rule_text, rule_applies = None, None
     for e in corr["events"]:
         if e["kind"] == "deleted":  # the rule is gone: no longer "not this time" either
             corr["one_off"], deleted = 0, True
+            rule_text = rule_applies = None
         elif e["kind"] == "reason":
             corr["one_off"], text, scope, deleted = 0, e["text"], e["scope"], False
+            applies = rule_applies = e["scope"]
+            rule_text = e["text"]
         elif e["kind"] == "one_off":
             corr["one_off"] = 1
+            if deleted:  # "not this time" after a delete opens the change again (U10)
+                text, scope, applies, deleted, reopened = None, None, None, False, True
             if e["text"]:
                 text, scope = e["text"], e["scope"]
+                applies = e["scope"]
         elif e["kind"] == "one_off_cleared":
             corr["one_off"] = 0
+            if reopened and not text:  # undone with nothing typed: deleted as before
+                deleted = True
+            elif text and text != rule_text:
+                rule_text, rule_applies = text, applies
+            reopened = False
+        elif e["kind"] == "applies_to":  # a tick-only change of the saved reason (U9)
+            applies = rule_applies = e["scope"]
     rule = _rule_of(store, corr["id"])
     corr["rule_id"] = rule["id"] if rule else None
     corr["rule_state"] = rule["state"] if rule else None
     corr["rule_version"] = rule["version"] if rule else None
     if rule and not (corr["one_off"] and text != rule["text"]):
+        # The rule keeps its own text, so it keeps its own tick, as main keeps the rule's
+        # scope: a draft equal to the rule's text does not bring its tick along (L1).
         text, scope = rule["text"], rule["scope"]
-    corr["text"], corr["scope"] = text, scope
+        applies = rule_applies if rule_text == rule["text"] else None
+        if applies is None:  # no event names it (not written by this app)
+            applies = "preset" if scope == "preset" else "both"
+    applies = OLD_APPLIES_TO.get(applies, applies) if text else None
+    corr["text"], corr["applies_to"] = text, applies
+    corr["scope"] = scope if scope in (None, "project", "preset") else _rule_scope(applies)
     corr["reason"] = None if corr["one_off"] else text
     corr["state"] = ("off" if corr["one_off"] or (rule and rule["state"] == "removed") else
                      "active" if rule and rule["state"] == "active" else "")
     if deleted:
-        corr["text"] = corr["reason"] = corr["scope"] = None
+        corr["text"] = corr["reason"] = corr["scope"] = corr["applies_to"] = None
         corr["state"] = "deleted"
     return corr
 
@@ -361,18 +453,33 @@ def mark_one_off(store: Store, correction_id: int, draft: str | None = None,
                  scope: str | None = None) -> None:
     """Not this time: the rating stays; the correction's rule, if any, is switched off and no
     longer sent. draft: text typed but not saved yet; it is kept as the one-off event's text and
-    becomes the rule's text if the one-off is undone."""
+    becomes the rule's text if the one-off is undone. scope: where the draft applies (see
+    applies_to_value). A draft is compared with the saved text exactly, as in T-8 (U11, K1):
+    the saved reason with a space added is a draft, kept as typed, so plain memory sends what
+    main sends. Without a new draft, a scope other than the saved tick (a tick that waited in
+    the bar beside the active saved reason) is kept as an 'applies_to' event and used if the
+    one-off is undone (T-19 U10, review Y2); None leaves the tick as saved. While the change is
+    already off (one-off on) no such tick is kept: the bar greys the ticks then, and undo gives
+    the rule main gives (final review 3, L1)."""
     logs: list[dict] = []
     with store.transaction():
         corr = _state(store, _record(store, correction_id))
         if draft is not None and (not draft.strip() or draft == corr["text"]):
             draft = None  # nothing typed, or only the saved reason shown in the field
+        if (draft is None and scope is not None and corr["state"] == "active"
+                and applies_to_value(scope) != corr["applies_to"]):
+            event = _event(store, correction_id, "applies_to", None, applies_to_value(scope),
+                           corr["rule_id"])
+            logs.append({"action": "applies_to", "correction_id": correction_id,
+                         "event_id": event, "scope": applies_to_value(scope),
+                         "rule_id": corr["rule_id"]})
         if corr["rule_state"] == "active":
             store.execute("UPDATE rules SET state='withdrawn', changed_at=? WHERE id=?",
                           (now(), corr["rule_id"]))
             logs.append({"action": "rule_withdrawn", "rule_id": corr["rule_id"],
                          "correction_id": correction_id})
-        event = _event(store, correction_id, "one_off", draft, scope if draft else None,
+        event = _event(store, correction_id, "one_off", draft,
+                       applies_to_value(scope) if draft else None,
                        corr["rule_id"])
         logs.append({"action": "one_off", "correction_id": correction_id, "event_id": event,
                      "draft": draft})
@@ -390,7 +497,7 @@ def clear_one_off(store: Store, correction_id: int) -> int | None:
             return None
         rule_id = None
         if corr["text"]:
-            rule_id = _set_rule(store, corr, corr["text"], corr["scope"] or "project", logs)
+            rule_id = _set_rule(store, corr, corr["text"], corr["applies_to"], logs)
         event = _event(store, correction_id, "one_off_cleared", rule_id=rule_id)
         logs.append({"action": "one_off_cleared", "correction_id": correction_id,
                      "event_id": event, "rule_id": rule_id})
@@ -399,23 +506,65 @@ def clear_one_off(store: Store, correction_id: int) -> int | None:
 
 
 def add_reason(store: Store, correction_id: int, reason: str, *,
-               scope: str = "project") -> int | None:
+               scope: str = "both") -> int | None:
     """Keep the reason exactly as typed (a new event) and make it the correction's rule: a new
     rule the first time, else the same rule updated in place. Returns the rule ID.
 
-    scope 'preset' uses the preset the folder had at the correction; without one the rule is
-    a project rule."""
+    scope: where the reason applies, 'both' (default), 'folder' or 'preset' ('project', the
+    name before T-19 U8, means both); it is stored with the reason event. Preset only makes a
+    preset rule, using the preset the folder had at the correction (without one the rule is a
+    project rule); both and folder only make a project rule. Exactly the saved reason given
+    again with another tick is a tick-only change: see set_applies_to (no second wording,
+    U9). Any other text, the saved reason with spaces added included, is a reason event as
+    typed and becomes the rule's text, as in T-8 (U11, K1: plain memory sends what main
+    sends; only the housekeeping input reads wordings equal after trimming as one). On a
+    rule that is off (one-off, or 'removed') the text is a new reason event as in T-8; the
+    bar does not call it then (box greyed)."""
     if not reason.strip():
         return None
+    scope = applies_to_value(scope)
+    logs: list[dict] = []
+    with store.transaction():
+        rows = store.execute("SELECT * FROM corrections WHERE id=?", (correction_id,))
+        if not rows:
+            return None
+        rule_id = _add_reason(store, _state(store, dict(rows[0])), reason, scope, logs)
+    _log(store, logs)
+    return rule_id
+
+
+def _add_reason(store: Store, corr: dict, reason: str, scope: str, logs: list[dict]) -> int:
+    """Inside a transaction: add_reason for the correction's current state corr."""
+    if (corr["state"] == "active" and reason == corr["reason"]
+            and scope != corr["applies_to"]):
+        kind, text, reason = "applies_to", None, corr["reason"]  # another tick (review X3)
+    else:
+        kind, text = "reason", reason
+    rule_id = _set_rule(store, corr, reason, scope, logs)
+    logs[-1]["event_id"] = _event(store, corr["id"], kind, text, scope, rule_id)
+    return rule_id
+
+
+def set_applies_to(store: Store, correction_id: int, scope: str) -> int | None:
+    """A tick-only change (T-19 U9; Lucas 2026-12-08: "edit the one in already"): the saved
+    reason now applies where scope says ('both', 'folder' or 'preset'). Written as an
+    'applies_to' event without text, so the reason is not repeated as another wording (the
+    housekeeping input lists each wording once, with the current tick); the rule is updated
+    as a re-save under the old dropdown was (version one higher only when the rule scope
+    changes). Nothing is written without an active saved reason ("not this time" on, no
+    reason, deleted) or when the tick is already so. Returns the rule ID, or None."""
+    scope = applies_to_value(scope)
     logs: list[dict] = []
     with store.transaction():
         rows = store.execute("SELECT * FROM corrections WHERE id=?", (correction_id,))
         if not rows:
             return None
         corr = _state(store, dict(rows[0]))
-        rule_id = _set_rule(store, corr, reason, scope, logs)
-        event = _event(store, correction_id, "reason", reason, scope, rule_id)
-        logs[-1]["event_id"] = event
+        if corr["state"] != "active" or not corr["reason"]:
+            return None
+        if scope == corr["applies_to"]:
+            return corr["rule_id"]
+        rule_id = _add_reason(store, corr, corr["reason"], scope, logs)
     _log(store, logs)
     return rule_id
 
@@ -424,10 +573,12 @@ def _record(store: Store, correction_id: int) -> dict:
     return dict(store.execute("SELECT * FROM corrections WHERE id=?", (correction_id,))[0])
 
 
-def _set_rule(store: Store, corr: dict, text: str, scope: str, logs: list[dict]) -> int:
+def _set_rule(store: Store, corr: dict, text: str, scope: str | None,
+              logs: list[dict]) -> int:
     """Make the correction's rule active with this text and scope: insert it the first time,
-    else update it in place (version one higher when the text or scope changes)."""
-    if scope == "preset" and corr["preset_name"]:
+    else update it in place (version one higher when the text or scope changes). scope: a
+    where-it-applies value or a rule scope; only preset makes a preset rule."""
+    if _rule_scope(scope) == "preset" and corr["preset_name"]:
         scope_key = corr["preset_name"]
     else:
         scope, scope_key = "project", corr["folder"]

@@ -44,9 +44,13 @@ Then open the folder in the viewer (F5 reloads the model's answers).
 
 ## Corrections and memory (early)
 When your rating differs from the model's stars, a field appears under the model's view: type why
-and press Enter, and the reason is kept as a rule, in your words, for this folder (or for the
-folder's preset, if it has one). Each rating change has its own rule, so a photo changed twice
-can have two active rules; pressing Enter again with new text updates that change's rule. "Not
+and press Enter, and the reason is kept as a rule, in your words, for this folder. When the
+folder has a preset, a line under the field ("Applies to: folder + preset") opens to two ticks,
+"This folder" and "Preset: NAME", both ticked by default (one always stays ticked); with only the
+preset ticked the rule is the preset's, otherwise the folder's. A tick changed for a saved reason
+is saved at once (the reason is not repeated); beside text not saved yet the bar says "Not saved:
+Enter saves". The ticks are greyed while "Not this time" is on. Each rating change has its own
+rule, so a photo changed twice can have two active rules; pressing Enter again with new text updates that change's rule. "Not
 this time" keeps your rating but switches the rule off; switching it off again turns the same
 rule back on with your latest text (text typed but not saved is kept too). Under the field, the
 bar lists the photo's changes, newest first, with each reason and whether its rule is active or off.
@@ -96,6 +100,57 @@ frame still has the rating you gave with it; giving the same rating again change
 .venv\Scripts\python -m photocull.pipeline FOLDER --long-edge 1536     # size of the image sent
 .venv\Scripts\python -m photocull.memory list --all                    # rules, with state and version
 .venv\Scripts\python -m photocull.memory corrections                  # every change and its steps
+```
+
+### Compiled memory (experimental, off by default)
+A second, text-only model call reads all corrections of one scope (a project folder, or a preset)
+and writes rules: each a preference or a penalty, with the photo types and visual elements it
+applies to (from a fixed list), when it applies, and the corrections it came from. Photo-specific
+notes and the list of changes are stored but never sent. Each correction teaches two scopes,
+compiled separately: its folder, and the preset the folder used when the correction was made
+(the folder's current preset when none was recorded); a preset learns from every folder that
+uses it. The correction bar's two ticks decide where a reason goes: both (the default) = the
+folder's compile, and the preset's, where the model judges from the wording whether the reason
+is limited to one shoot (then it stays out of the preset); this folder only = never the preset;
+the preset only = always the preset (never dropped as shoot-only) and not the folder. Reasons
+saved before the ticks count as both ("This folder") or the preset only ("Preset"). The text
+the assessing model gets is put together by the app: it writes the header, two sentences on
+how preferences and penalties apply, and the labels; each rule's statement and condition are
+the model's own words, sent as written once they pass the checks (known correction ids, list
+values, length). The model is told never to name a file or project. Each correction comes with what the assessing model was given then: the preset and
+the rules in effect, a rule's text only when it belongs to the scope being compiled and is still
+active (rules of the other level by number only). Corrections whose rule is switched off,
+deleted, replaced or removed are not used; when none is left, compiling again stores an empty
+version without a model call (backend and model recorded as none, no key needed), so the scope's
+earlier rules stop being sent; compiling again while that empty version is active records
+nothing. A compile fails, without a retry, when the model stopped at its length limit or the
+input filled (nearly) all of Ollama's context; the error gives the token counts. The call waits
+up to 15 minutes. Both backends sample alike for this call (temperature 1.0, top-p 0.95, top-k 64;
+at temperature 0 gemma re-checked its rules in a loop); photo calls stay at temperature 0. Each
+compile is kept as a version; a valid one becomes active, and an earlier
+one can be made active again. A valid answer whose scope changed while the model answered (a
+newer compile or restore, also a restore back to the version it started from, or a correction
+switched off or added) is kept as superseded: never active, not restorable; compile again. Each
+new correction records the files of its photo at that moment, and corrections are grouped per
+photo by those files, so a different photo saved later under the same name is another photo and
+a RAW and its JPEG stay one; corrections made before this record are grouped only with
+corrections of the same file contents. Calls are logged in `memory-log/housekeeping-calls.jsonl`. Nothing
+runs on its own and the viewer does not use it; `--memory on` (the default) still sends the raw
+rules. In `--memory compiled`, a folder with no version of its own is rated with its preset's
+active version only (its own rules stay empty); the run log and each answer record the versions
+sent as a list of scope and id (`[{"scope": "preset", "id": 14}]`, the folder left out). The
+run stops only when neither the folder nor its preset has an active version (also when another
+program takes that away just before the run starts; the preset and versions are read together,
+once). A refused run may leave SQLite's `-shm` file beside a store whose last session ended
+without closing its write-ahead log; the store and its `-wal` file are unchanged.
+
+```
+.venv\Scripts\python -m photocull.memory compile FOLDER --key-file FILE           # project scope (Gemini gemini-3.8-flash)
+.venv\Scripts\python -m photocull.memory compile --preset landscape --backend ollama   # preset scope (Ollama gemma4:26b)
+.venv\Scripts\python -m photocull.memory compiled list                 # versions ((active): in use), then activations
+.venv\Scripts\python -m photocull.memory compiled show 3 --full        # rules, notes, changes, text sent, raw answers
+.venv\Scripts\python -m photocull.memory compiled restore 2            # make an earlier version active
+.venv\Scripts\python -m photocull.pipeline FOLDER --memory compiled    # preset text + compiled texts (read once per run), no raw rules
 ```
 
 ## Export and check

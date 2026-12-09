@@ -9,8 +9,9 @@ records the result shown to the user. Keys and image bytes are never written.
 Resume: a photo with a successful assessment under the same cache key is skipped, so an
 interrupted run continues without repeating finished photos. Failed photos are tried again.
 
-Memory (T-8): the preset text and the rules that apply are added to the user text when the
-run gives a memory source; a "memory" log line per photo lists what was read. A photo the
+Memory (T-8): the preset text and the rules that apply (or, in compiled mode, T-19, the active
+compiled texts) are added to the user text when the run gives a memory source; a "memory" log
+line per photo lists what was read. A photo the
 user has already rated and that has an answer from the same backend, model and preview size is
 kept as it is (only unreviewed photos are reassessed). Every kept or cached photo gets a
 "skipped" log line naming the answer it keeps. Preview settings (the size sent) can be changed
@@ -243,7 +244,8 @@ class _Run:
             # what was actually sent, so a later correction does not depend on current state
             "memory": json.dumps({k: memory_info[k] for k in ("on", "preset", "preset_text", "key")}
                                  | {"rule_ids": [r["id"] for r in memory.rules],
-                                    "preview_sha": preview_row["sha256"]}),
+                                    "preview_sha": preview_row["sha256"]}
+                                 | memory.compiled_info()),
         }
         if answer is None:
             result |= {"status": "failed", "error": "; ".join(errors)}
@@ -274,7 +276,11 @@ def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id:
              "model": backend.model, "settings": backend.settings, "prompt_sha": PROMPT_SHA,
              "system_text": SYSTEM_TEXT, "criteria_text": CRITERIA_TEXT, "frames": len(frames),
              "preview_settings": settings, "memory_on": first.on, "preset": first.preset_name,
-             "preset_text": first.preset_text})
+             "preset_text": first.preset_text}
+            # compiled mode only, so off/on run headers stay exactly as before T-19
+            | ({"memory_mode": first.mode_name,
+                "compiled_versions": first.compiled_info()["compiled_versions"]}
+               if first.mode == "compiled" else {}))
     preview_key = settings_key(settings)
     for item in frames:
         kept = (store.ok_assessment(item.source_hash, backend.name, backend.model, preview_key,

@@ -809,6 +809,106 @@ class RuleDeleteButton(QAbstractButton):
         painter.drawText(QRectF(self.rect()), Qt.AlignmentFlag.AlignCenter, "×")
 
 
+class SummaryButton(QAbstractButton):
+    """A quiet one-line text button: dim text, light on hover or Tab focus, with an arrow
+    that shows whether what it opens is open. Takes focus only by Tab."""
+
+    def __init__(self):
+        super().__init__()
+        self.setCheckable(True)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
+
+    def _label(self) -> str:
+        return ("▾ " if self.isChecked() else "▸ ") + self.text()
+
+    def sizeHint(self):
+        metrics = self.fontMetrics()
+        return QSize(metrics.horizontalAdvance(self._label()) + 4, max(20, metrics.height()))
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setPen(QColor(theme.TEXT if self.underMouse() or self.hasFocus()
+                              else theme.TEXT_DIM))
+        painter.drawText(QRectF(self.rect()),
+                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                         self._label())
+
+
+APPLIES_SUMMARY = memory.APPLIES_WORDS
+
+
+class AppliesTo(QWidget):
+    """Where a reason applies (T-19 U8, Lucas 2026-12-08): one collapsed line ("Applies to:
+    folder + preset") that opens to two ticks, "This folder" and "Preset: NAME". Both ticked by
+    default; the last tick cannot be taken off. value(): 'both', 'folder' or 'preset' (see
+    photocull.memory.rules). Plain memory makes a folder rule for both and folder only and a
+    preset rule for preset only, as the dropdown's "This folder" and "Preset" did. changed:
+    the value after a tick click (U9: the bar saves it at once or marks it unsaved)."""
+
+    changed = Signal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.summary = SummaryButton()
+        self.summary.toggled.connect(self._open)
+        self.folder = QCheckBox("This folder")
+        self.preset = QCheckBox("Preset")
+        for tick in (self.folder, self.preset):
+            tick.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # rating keys stay where they were
+            tick.setCursor(Qt.CursorShape.PointingHandCursor)
+            tick.setChecked(True)
+            tick.clicked.connect(lambda on, t=tick: self._ticked(t, on))
+            tick.hide()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(theme.SPACE * 2)
+        row.addWidget(self.summary)
+        row.addWidget(self.folder)
+        row.addWidget(self.preset)
+        row.addStretch(1)
+        self._update_summary()
+
+    def value(self) -> str:
+        if self.folder.isChecked() and self.preset.isChecked():
+            return "both"
+        return "folder" if self.folder.isChecked() else "preset"
+
+    def show_for(self, preset_name: str | None, value: str | None, collapse: bool) -> None:
+        """Ticked as saved (both when nothing is); collapse for a newly shown correction."""
+        value = value or "both"
+        self.preset.setText(f"Preset: {preset_name}" if preset_name else "Preset")
+        self.folder.setChecked(value in ("both", "folder"))
+        self.preset.setChecked(value in ("both", "preset"))
+        if collapse:
+            self.summary.setChecked(False)
+        self._update_summary()
+        self.setVisible(bool(preset_name))
+
+    def _open(self, on: bool) -> None:
+        self.folder.setVisible(on)
+        self.preset.setVisible(on)
+        self.summary.updateGeometry()
+
+    def _ticked(self, tick: QCheckBox, on: bool) -> None:
+        if not on and not (self.folder.isChecked() or self.preset.isChecked()):
+            tick.setChecked(True)  # at least one stays ticked
+            return
+        self._update_summary()
+        self.changed.emit(self.value())
+
+    def set_ticks_enabled(self, on: bool) -> None:
+        """Greyed while "Not this time" is on (U9, review X2): nothing is learned then."""
+        self.folder.setEnabled(on)
+        self.preset.setEnabled(on)
+
+    def _update_summary(self) -> None:
+        self.summary.setText(f"Applies to: {APPLIES_SUMMARY[self.value()]}")
+        self.summary.updateGeometry()
+        self.summary.update()
+
+
 class CorrectionBar(QWidget):
     """Shown when the user changes a rating: away from the model's stars, or again after an
     earlier change (back to the model's stars too). An optional reason becomes this change's
@@ -817,11 +917,13 @@ class CorrectionBar(QWidget):
     and, while that rule is off, a small × to delete it. Without a current change only the
     listed changes show."""
 
-    reason_entered = Signal(str, str)  # reason, scope ('project' or 'preset')
+    reason_entered = Signal(str, str)  # reason, where it applies ('both', 'folder', 'preset')
+    applies_changed = Signal(str)  # a tick change for the saved reason (U9)
     rule_deleted = Signal(int)  # a change's correction ID
     one_off_changed = Signal(bool)
     rule_switched = Signal(int, bool)  # an earlier change's correction ID, on
     PLACEHOLDER = "Why? Optional. Enter saves it as a rule for later photos"
+    UNSAVED = "Not saved: Enter saves"  # a tick changed beside text not saved yet (U9)
 
     def __init__(self):
         super().__init__()
@@ -829,8 +931,9 @@ class CorrectionBar(QWidget):
         self.reason.setPlaceholderText(self.PLACEHOLDER)
         self.reason.setMaxLength(300)
         self.reason.returnPressed.connect(self._enter)
-        self.scope = PopupComboBox()
-        self.scope.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.reason.textChanged.connect(self._show_unsaved)
+        self.applies = AppliesTo()  # shown only when the folder has a preset
+        self.applies.changed.connect(self._ticked)
         self.one_off = Toggle("Not this time")
         self.one_off.setToolTip("Keep this rating, but learn nothing from it")
         self.one_off.toggled.connect(self._one_off)
@@ -848,19 +951,22 @@ class CorrectionBar(QWidget):
         self.rule_switches: dict[int, RuleSwitch] = {}  # correction ID -> its line's switch
         self.rule_deletes: dict[int, RuleDeleteButton] = {}  # correction ID -> its line's ×
         self._current: int | None = None
+        self._saved_reason: str | None = None  # of the current change, as stored
+        self._saved_applies = "both"
+        self._status = ""  # status_text of the current change
         self._shown: tuple | None = None  # the current change on display
         self._shown_history: tuple | None = None
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(theme.SPACE)
         row.addWidget(self.reason, 1)
-        row.addWidget(self.scope)
         row.addWidget(self.one_off)
         row.addWidget(self.saved)
         column = QVBoxLayout(self)
         column.setContentsMargins(theme.SPACE // 2, 0, theme.SPACE // 2, theme.SPACE // 2)
         column.setSpacing(theme.SPACE // 2)
         column.addLayout(row)
+        column.addWidget(self.applies)
         column.addWidget(self.history)
         self.hide()
 
@@ -874,8 +980,8 @@ class CorrectionBar(QWidget):
         listed (a deleted rule's change has none)."""
         history = [c for c in (history or []) if c["text"]]
         if state is None:
-            self._shown = self._current = None
-            for widget in (self.reason, self.scope, self.one_off, self.saved):
+            self._shown = self._current = self._saved_reason = None
+            for widget in (self.reason, self.applies, self.one_off, self.saved):
                 widget.hide()
             self._show_history(history)
             self.setVisible(bool(history))
@@ -884,21 +990,29 @@ class CorrectionBar(QWidget):
             widget.show()
         self._current = state["id"]
         shown = (state["id"], state["rule_id"], state["rule_version"], state["state"],
-                 state["scope"])
+                 state["scope"], state["applies_to"])
         if shown != self._shown:  # unchanged: keep what the user is typing (frequent refresh)
+            new_change = self._shown is None or self._shown[0] != state["id"]
+            # the × just deleted the change's rule or kept draft (its last event)
+            just_deleted = (state["state"] == "deleted"
+                            and state["events"][-1]["kind"] == "deleted")
             self._shown = shown
+            off = state["state"] == "off"  # one-off, or a rule 'removed' (2026-12-07 stores)
             self.one_off.blockSignals(True)
-            self.one_off.setChecked(bool(state["one_off"]))
+            self.one_off.setChecked(off)
             self.one_off.blockSignals(False)
+            self._saved_reason = state["reason"]
+            self._saved_applies = state["applies_to"] or "both"
+            self._status = status_text(state)
+            applies = state["applies_to"]
+            if not new_change and state["text"] is None and not just_deleted:
+                applies = self.applies.value()  # no text to hold a tick: keep it (U10);
+            # a rule deleted just now starts the ticks afresh (both)
+            self.applies.show_for(state["preset_name"], applies, collapse=new_change)
+            self.applies.set_ticks_enabled(not off)
             self.reason.setText(state["reason"] or "")
-            self.reason.setEnabled(not state["one_off"])
-            self.scope.clear()
-            self.scope.addItem("This folder", "project")
-            if state["preset_name"]:
-                self.scope.addItem(f"Preset: {state['preset_name']}", "preset")
-            self.scope.setVisible(bool(state["preset_name"]))
-            self.scope.setCurrentIndex(max(0, self.scope.findData(state["scope"] or "project")))
-            self.saved.setText(status_text(state))
+            self.reason.setEnabled(not off)
+            self._show_unsaved()
         self._show_history(history)
         self.show()
 
@@ -954,16 +1068,44 @@ class CorrectionBar(QWidget):
 
     def _enter(self):
         if self.reason.text().strip():
-            self.reason_entered.emit(self.reason.text(), self.scope.currentData() or "project")
+            self.reason_entered.emit(self.reason.text(), self.applies.value())
+        elif self._saved_reason and self.unsaved():  # an empty box stands for the saved
+            self.reason_entered.emit(self._saved_reason, self.applies.value())  # reason (U10)
+
+    def _shows_saved_reason(self) -> bool:
+        """The box holds exactly the saved reason, or nothing, which stands for it (U10,
+        review Y1): Enter on an empty box never deletes the reason. Any other text, the saved
+        reason with a space added included, is an edit, as in T-8 (U11, K1)."""
+        text = self.reason.text()
+        return bool(self._saved_reason) and (not text.strip() or text == self._saved_reason)
+
+    def _ticked(self, value: str):
+        """A tick click: saved at once when the box shows the saved reason (U9, review X1;
+        U10: or is empty); otherwise it goes with the text when Enter saves it, and the bar
+        says so. See the state table in the U10 evidence."""
+        if value != self._saved_applies and self._shows_saved_reason():
+            self.applies_changed.emit(value)
+        self._show_unsaved()
+
+    def unsaved(self) -> bool:
+        """A tick differs from the stored one and waits for Enter: with the text in the box, or
+        with an empty box standing for the saved reason (U10)."""
+        return (self._current is not None and self.applies.value() != self._saved_applies
+                and bool(self.reason.text().strip() or self._saved_reason))
+
+    def _show_unsaved(self, _text: str = ""):
+        self.saved.setText(self.UNSAVED if self.unsaved() else self._status)
 
     def _one_off(self, on: bool):
         self.reason.setEnabled(not on)
+        self.applies.set_ticks_enabled(not on)
         self.one_off_changed.emit(on)
 
 
 def status_text(state: dict) -> str:
-    """What happened to the correction's rule, in a few words."""
-    if state["one_off"]:
+    """What happened to the correction's rule, in a few words. A rule 'removed' in a store of
+    2026-12-07 is off and reads as "Not this time" (U10)."""
+    if state["state"] == "off":
         return "Not this time: rule off" if state["rule_id"] else "Not this time"
     if state["state"] == "active":
         return "Rule updated" if state["rule_version"] > 1 else "Saved as a rule"
@@ -1104,6 +1246,7 @@ class MainWindow(QMainWindow):
         self.viewer.rated.connect(self.rate_current)
         self.viewer.correction.reason_entered.connect(self._save_reason)
         self.viewer.correction.one_off_changed.connect(self._set_one_off)
+        self.viewer.correction.applies_changed.connect(self._set_applies)
         self.viewer.correction.rule_switched.connect(self._switch_rule)
         self.viewer.correction.rule_deleted.connect(self._delete_rule)
         self.folder: Path | None = None
@@ -1521,15 +1664,28 @@ class MainWindow(QMainWindow):
             return None
         return self.corrections.get(self.model.frames[index.row()].stem)
 
-    def _save_reason(self, reason: str, scope: str):
+    def _save_reason(self, reason: str, applies_to: str):
         correction = self._current_correction()
         if correction is None or self.store is None:
             return
-        memory.add_reason(self.store, correction, reason, scope=scope)
+        state = memory.correction(self.store, correction)
+        if not (state["state"] == "active" and reason == state["reason"]
+                and state["applies_to"] == applies_to):  # Enter again on the saved reason
+            memory.add_reason(self.store, correction, reason, scope=applies_to)  # writes nothing
         text = status_text(memory.correction(self.store, correction))
         self.statusBar().showMessage(f"{text}; it is sent with later photos", 4000)
         self._update_info()
         self.grid.setFocus()
+
+    def _set_applies(self, applies_to: str):
+        """A tick changed for the saved reason: the reason takes it, no second wording (U9)."""
+        correction = self._current_correction()
+        if correction is None or self.store is None:
+            return
+        if memory.set_applies_to(self.store, correction, applies_to) is not None:
+            self.statusBar().showMessage(
+                f"Applies to: {memory.APPLIES_WORDS[applies_to]}; saved", 4000)
+        self._update_info()
 
     def _set_one_off(self, on: bool):
         correction = self._current_correction()
@@ -1538,7 +1694,7 @@ class MainWindow(QMainWindow):
         bar = self.viewer.correction
         if on:  # a reason typed but not saved is kept, and used if the one-off is undone
             memory.mark_one_off(self.store, correction, draft=bar.reason.text(),
-                                scope=bar.scope.currentData())
+                                scope=bar.applies.value())
             self.statusBar().showMessage("Not this time: rule off", 4000)
         else:
             if memory.clear_one_off(self.store, correction) is not None:
