@@ -5,7 +5,8 @@ A run is the command line `python -m photocull.pipeline FOLDER --data ... --back
 (the import line, one line per photo, the summary) and its exit code. Compiling memory is
 `python -m photocull.memory --data ... compile ...` the same way. So the window sends exactly
 what the command line sends: the preset is saved to the store when it is chosen (as
-`python -m photocull.memory use` and `preset` do) and the run gets no preset options.
+`python -m photocull.memory use` and `preset` do) and the run gets no preset options. The zoom
+choice is always passed as `--require-detail`, so the window never relies on its default.
 
 Environment:
     PHOTOCULL_GEMINI_KEY_FILE   the Gemini key file, passed on to the child process only. The
@@ -67,6 +68,10 @@ MODELS = (("Gemma (local)", "ollama", "gemma4:26b"),
 MEMORY_CHOICES = (("Memory off", "off"), ("Memory on", "on"), ("Compiled memory", "compiled"))
 COMPILED_INDEX = 2
 COMPILED_MISSING = "Compiled memory (not compiled yet)"
+# label, --require-detail
+ZOOM_CHOICES = (("Auto zoom", "auto"), ("Zoom on", "on"), ("Zoom off", "off"))
+ZOOM_TIP = ("Zoom: the model names one area and sees it at higher resolution before its final "
+            "answer (about twice the calls and time).\nAuto zoom: on for Gemini, off for Gemma.")
 NO_PRESET = "(none)"
 NEW_PRESET = "New preset…"
 
@@ -116,11 +121,11 @@ def gemini_key_file() -> str | None:
     return os.environ.get(KEY_FILE_ENV, "").strip() or None
 
 
-def pipeline_args(folder, data_dir, backend: str, model: str, memory: str,
+def pipeline_args(folder, data_dir, backend: str, model: str, memory: str, zoom: str,
                   key_file: str | None = None) -> list[str]:
     """The arguments after `python -m photocull.pipeline` for a run of the folder."""
     args = [str(folder), "--data", str(data_dir), "--backend", backend, "--model", model,
-            "--memory", memory]
+            "--memory", memory, "--require-detail", zoom]
     if backend == "gemini" and key_file:
         args += ["--key-file", str(key_file)]
     return args
@@ -491,10 +496,19 @@ class RunPanel(QObject):
             self.memory_choice.addItem(label, value)
         self.memory_choice.setCurrentIndex(1)  # on, as the command line
         bar.addWidget(self.memory_choice)
+        zoom_label = QLabel("Zoom")
+        zoom_label.setToolTip(ZOOM_TIP)
+        bar.addWidget(zoom_label)
+        self.zoom_choice = PopupComboBox()
+        for label, value in ZOOM_CHOICES:
+            self.zoom_choice.addItem(label, value)
+        self.zoom_choice.setCurrentIndex(0)  # auto, as the command line
+        self.zoom_choice.setToolTip(ZOOM_TIP)
+        bar.addWidget(self.zoom_choice)
         bar.addWidget(QLabel("Preset"))
         self.preset_choice = PopupComboBox()
         bar.addWidget(self.preset_choice)
-        for combo in (self.model_choice, self.memory_choice, self.preset_choice):
+        for combo in self._combos():
             combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # keep the number keys for rating
         self.edit_button = _button("Edit…")
         self.edit_button.clicked.connect(self.edit_preset)
@@ -508,6 +522,7 @@ class RunPanel(QObject):
         bar.addWidget(self.rate_button)
         self.model_choice.currentIndexChanged.connect(lambda _i: self.refresh())
         self.memory_choice.currentIndexChanged.connect(lambda _i: self.refresh())
+        self.zoom_choice.currentIndexChanged.connect(lambda _i: self.refresh())
         self.preset_choice.activated.connect(self._preset_chosen)
         self.refresh()
 
@@ -535,6 +550,9 @@ class RunPanel(QObject):
     def _status(self, text: str) -> None:
         self.window.statusBar().showMessage(text)
 
+    def _combos(self) -> tuple:
+        return self.model_choice, self.memory_choice, self.zoom_choice, self.preset_choice
+
     def _choice(self) -> tuple[str, str, str]:
         backend, model = self.model_choice.currentData()
         return backend, model, self.memory_choice.currentData()
@@ -543,7 +561,7 @@ class RunPanel(QObject):
         """Enable each control for the current state."""
         has_folder = self.window.folder is not None and self.window.store is not None
         idle = not self.busy and not self.checking
-        for combo in (self.model_choice, self.memory_choice, self.preset_choice):
+        for combo in self._combos():
             combo.setEnabled(has_folder and idle)
         self.edit_button.setEnabled(has_folder and idle and self.preset_choice.currentIndex() > 0
                                     and self.preset_choice.currentText() != NEW_PRESET)
@@ -584,7 +602,7 @@ class RunPanel(QObject):
                                          for i in range(combo.count())))
 
     def folder_opened(self) -> None:
-        """A folder was opened: show its preset; model and memory choice stay."""
+        """A folder was opened: show its preset; model, memory and zoom choice stay."""
         self.fill_presets()
         self.update_compiled()
         if self.memory_view is not None:
@@ -745,7 +763,7 @@ class RunPanel(QObject):
         ok = self._launch(
             "run", "photocull.pipeline",
             pipeline_args(window.folder, window.store.data_dir, backend, model, memory,
-                          gemini_key_file()),
+                          self.zoom_choice.currentData(), gemini_key_file()),
             backend, f"rate folder {window.folder.name}, {total} photos",
             max(1, math.ceil(total * SECONDS_PER_PHOTO / 60)), self._status)
         if ok:

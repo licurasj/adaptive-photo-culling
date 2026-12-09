@@ -80,6 +80,12 @@ def _open_upright(frame: Frame):
     return upright
 
 
+def source_size(frame: Frame) -> tuple[int, int]:
+    """Width and height in pixels of the frame's upright full-size source (what crops are cut
+    from)."""
+    return _open_upright(frame).size
+
+
 def prepare_crop(frame: Frame, region: list[float], settings: dict = PREVIEW_SETTINGS) -> PreparedPreview:
     """Cut region [left, top, right, bottom] (fractions of the upright picture) from the
     full-size source and scale it down to the preview size if larger. Metadata stripped."""

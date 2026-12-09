@@ -71,6 +71,44 @@ PROMPT_SHA = hashlib.sha256(
     json.dumps([SYSTEM_TEXT, CRITERIA_TEXT, DETAIL_TEXT, retry_text(["X"])]).encode()
 ).hexdigest()[:16]
 
+# Required zoom (photocull.pipeline.assess, require_detail): its own block, used only in runs with
+# the zoom on. In the first-look calls it takes the place of the detail_request line of SYSTEM_TEXT
+# (the field the zoom changes), so the first look must name one area. The detail call that follows,
+# and every run with the zoom off, use SYSTEM_TEXT unchanged; nothing above is edited.
+ZOOM_TEXT = """- detail_request: always give {"region": [left, top, right, bottom] as integers from 0 to
+  1000 of the image width and height, "why": short} for the one area you most need to see closer
+  to judge the photo, usually the main subject, so you can check its focus and sharpness. You will
+  then get that area at higher resolution, once, and give your final answer after seeing it."""
+ZOOM_MISSING_ERROR = ("detail_request must name one area in this answer (region and why); "
+                      "it is required")
+
+
+def with_zoom_text(system_text: str) -> str:
+    """system_text with its detail_request field line (and the indented lines that continue it)
+    replaced by ZOOM_TEXT. Raises ValueError when the text has no such field line."""
+    lines = system_text.split("\n")
+    start = next((i for i, line in enumerate(lines) if line.startswith("- detail_request:")), None)
+    if start is None:
+        raise ValueError("system text has no '- detail_request:' line for the zoom text")
+    end = start + 1
+    while end < len(lines) and lines[end].startswith("  "):
+        end += 1
+    return "\n".join(lines[:start] + [ZOOM_TEXT] + lines[end:])
+
+
+SYSTEM_TEXT_ZOOM = with_zoom_text(SYSTEM_TEXT)
+# Everything a zoom run sends: main's texts (the detail call uses SYSTEM_TEXT) plus the zoom's.
+PROMPT_SHA_ZOOM = hashlib.sha256(
+    json.dumps([SYSTEM_TEXT, CRITERIA_TEXT, DETAIL_TEXT, retry_text(["X"]), SYSTEM_TEXT_ZOOM,
+                ZOOM_MISSING_ERROR]).encode()
+).hexdigest()[:16]
+
+
+def prompt_sha_for(zoom: bool) -> str:
+    """The prompt hash of a run with the zoom on or off (off: PROMPT_SHA, as without the zoom)."""
+    return PROMPT_SHA_ZOOM if zoom else PROMPT_SHA
+
+
 IMAGE_KINDS = ("photograph", "not_photograph", "unsure")
 REGION_SCALE = 1000  # boxes are integers 0-1000 of the image width and height
 

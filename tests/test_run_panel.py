@@ -138,7 +138,44 @@ def test_row_1_no_folder_open_everything_off(app):
         "Gemma (local)", "Gemini (Google, paid)"]
     assert [panel.memory_choice.itemText(i) for i in range(3)][:2] == ["Memory off", "Memory on"]
     assert panel.memory_choice.currentData() == "on"
+    assert not panel.zoom_choice.isEnabled()
+    assert panel.zoom_choice.focusPolicy() == Qt.FocusPolicy.NoFocus
     window.close()
+
+
+def test_zoom_choice_labels_default_and_tip(app):
+    """Auto / On / Off beside Memory, default Auto (the command line's default), and a tip that
+    says what Auto means for each model, since the row shows no other hints."""
+    window = MainWindow()
+    panel = window.run_panel
+    combo = panel.zoom_choice
+    assert [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())] == [
+        ("Auto zoom", "auto"), ("Zoom on", "on"), ("Zoom off", "off")]
+    assert combo.currentData() == "auto"
+    assert "on for Gemini, off for Gemma" in combo.toolTip()
+    bar = panel.toolbar
+    widgets = [bar.widgetForAction(a) for a in bar.actions()]
+    at = widgets.index(combo)
+    assert widgets[at - 2] is panel.memory_choice  # beside Memory, after its own label
+    assert widgets[at - 1].text() == "Zoom"
+    window.close()
+
+
+def test_zoom_choice_enabled_like_the_memory_choice(app, tmp_path):
+    window = MainWindow()
+    panel = window.run_panel
+    states = [(panel.zoom_choice.isEnabled(), panel.memory_choice.isEnabled())]  # no folder
+    window.close()
+    window = open_window(make_photos(tmp_path / "shoot"))
+    panel = window.run_panel
+    states.append((panel.zoom_choice.isEnabled(), panel.memory_choice.isEnabled()))  # idle
+    panel.checking = True  # waiting for the Ollama check
+    panel.refresh()
+    states.append((panel.zoom_choice.isEnabled(), panel.memory_choice.isEnabled()))
+    panel.checking = False
+    panel.refresh()
+    assert states == [(False, False), (True, True), (False, False)]
+    close(window)
 
 
 def test_row_2_empty_folder(app, tmp_path):
@@ -452,9 +489,37 @@ def test_parity_launched_arguments_are_pipeline_args(app, tmp_path, child, ollam
     memory_choice = run_panel.MEMORY_CHOICES[memory_index][1]
     run_to_end(window)
     expected = run_panel.pipeline_args(folder, window.store.data_dir, backend, model,
-                                       memory_choice, str(key))
+                                       memory_choice, "auto", str(key))
     assert len(launched) == 1 and launched[0][-len(expected):] == expected
     assert json.loads(record.read_text(encoding="utf-8")) == ["photocull.pipeline", *expected]
+    close(window)
+
+
+@pytest.mark.parametrize("zoom_index", range(len(run_panel.ZOOM_CHOICES)))
+@pytest.mark.parametrize("model_index", range(len(run_panel.MODELS)))
+def test_zoom_choice_reaches_pipeline_args(app, tmp_path, child, ollama, monkeypatch,
+                                           model_index, zoom_index):
+    """Each zoom choice reaches the process as `--require-detail VALUE`, always passed, through
+    pipeline_args like the memory choice."""
+    folder = make_photos(tmp_path / "shoot", 3)
+    key = tmp_path / "key.txt"
+    key.write_text("GEMINI_API_KEY=not-a-real-key\n", encoding="utf-8")
+    monkeypatch.setenv(run_panel.KEY_FILE_ENV, str(key))
+    record = tmp_path / "args.json"
+    child(script=[["exit", 0]], record=str(record))
+    window = open_window(folder)
+    panel = window.run_panel
+    panel.model_choice.setCurrentIndex(model_index)
+    panel.zoom_choice.setCurrentIndex(zoom_index)
+    _label, backend, model = run_panel.MODELS[model_index]
+    zoom = run_panel.ZOOM_CHOICES[zoom_index][1]
+    run_to_end(window)
+    expected = run_panel.pipeline_args(folder, window.store.data_dir, backend, model, "on",
+                                       zoom, str(key))
+    launched = json.loads(record.read_text(encoding="utf-8"))
+    assert launched == ["photocull.pipeline", *expected]
+    at = launched.index("--require-detail")
+    assert launched[at + 1] == zoom and launched.count("--require-detail") == 1
     close(window)
 
 
@@ -623,6 +688,7 @@ def test_row_24_another_folder_after_a_run(app, tmp_path, child):
     panel = window.run_panel
     gemini(window)
     panel.memory_choice.setCurrentIndex(0)
+    panel.zoom_choice.setCurrentIndex(2)
     child(script=[["out", "imported 3 frames (3 files hashed, 3 previews made) into x"],
                   ["out", ("run r: 0 assessed, 3 already done, 0 failed, 0 rated by you "
                            "(kept), 0 calls; log x")], ["exit", 0]])
@@ -633,6 +699,7 @@ def test_row_24_another_folder_after_a_run(app, tmp_path, child):
     assert panel.preset_choice.currentText() == "birds"
     assert panel.model_choice.currentData() == ("gemini", "gemini-3.8-flash")
     assert panel.memory_choice.currentData() == "off"
+    assert panel.zoom_choice.currentData() == "off"  # remembered like the memory choice
     assert controls(panel)["rate"]
     close(window)
 

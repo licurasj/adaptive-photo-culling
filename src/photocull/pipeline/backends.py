@@ -63,6 +63,7 @@ def load_key(key_file: Path) -> str:
 
 class Ollama:
     name = "ollama"
+    zoom_default = False  # required zoom (assess require_detail "auto"): off for local models
 
     def __init__(self, model: str, url: str = OLLAMA_URL):
         self.model, self.url = model, url
@@ -77,10 +78,10 @@ class Ollama:
             turn["images"] = [image_b64]
         return history + [{"role": "assistant", "content": answer or ""}, turn]
 
-    def build(self, history) -> dict:
+    def build(self, history, system_text: str = SYSTEM_TEXT) -> dict:
         return {"model": self.model, "stream": False, "format": ANSWER_SCHEMA_JSON,
                 "options": self.settings,
-                "messages": [{"role": "system", "content": SYSTEM_TEXT}] + history}
+                "messages": [{"role": "system", "content": system_text}] + history}
 
     def text_turn(self, text: str) -> list[dict]:
         return [{"role": "user", "content": text}]
@@ -108,6 +109,7 @@ class Ollama:
 
 class Gemini:
     name = "gemini"
+    zoom_default = True  # required zoom (assess require_detail "auto"): on for Gemini
 
     def __init__(self, model: str, key_file: Path):
         self.model = model
@@ -128,8 +130,8 @@ class Gemini:
         return history + [{"role": "model", "parts": [{"text": answer or ""}]},
                           {"role": "user", "parts": parts}]
 
-    def build(self, history) -> dict:
-        return {"systemInstruction": {"parts": [{"text": SYSTEM_TEXT}]},
+    def build(self, history, system_text: str = SYSTEM_TEXT) -> dict:
+        return {"systemInstruction": {"parts": [{"text": system_text}]},
                 "contents": history,
                 "generationConfig": {**self.settings, "responseSchema": ANSWER_SCHEMA_GEMINI}}
 

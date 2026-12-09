@@ -3,7 +3,7 @@
     python -m photocull.pipeline FOLDER [--backend ollama --model gemma4:26b] [--limit N]
     python -m photocull.pipeline FOLDER --backend gemini --model gemini-3.8-flash --key-file FILE
     ... [--memory on|off|compiled] [--preset NAME [--preset-text TEXT] | --no-preset]
-    ... [--long-edge PX]
+    ... [--long-edge PX] [--require-detail auto|on|off]
 
 Imports the folder (identities, ratings, previews), then assesses every photo that has no
 answer yet for this prompt and model. Results go to the app's store; the viewer shows them.
@@ -17,6 +17,11 @@ of the raw rules, taken once for the whole run; a project with no version of its
 preset's version only. When neither has an active compiled version it stops with an error
 before changing anything (build one with `python -m photocull.memory compile FOLDER`). --long-edge changes the size of
 the preview sent to the model (default 1024); it is part of the cache key and the call log.
+--require-detail (default auto: on for Gemini, off for Ollama; on / off force it): the required
+zoom. The first look must name one area, which is then sent closer through the detail pass, and
+the answer after it is the final score; about two calls and twice the time per photo. A rated
+line then shows "[first N, zoom STATUS]" after its call count, and the run ends with a zoom
+count line.
 Data folder: PHOTOCULL_DATA or the default (see photocull.store.db).
 """
 from __future__ import annotations
@@ -34,7 +39,7 @@ from photocull.memory.housekeeping import (
     no_compiled_message,
 )
 from photocull.memory.rules import context_for, folder_key
-from photocull.pipeline.assess import RateLimited, assess_frames
+from photocull.pipeline.assess import REQUIRE_DETAIL_CHOICES, RateLimited, assess_frames
 from photocull.pipeline.backends import Gemini, Ollama
 from photocull.pipeline.prompt import answer_warnings
 from photocull.store.db import Store, default_data_dir
@@ -70,15 +75,19 @@ def _one_line(text) -> str:
 
 def result_line(stem: str, result) -> str:
     """One printed line per photo: the stars, a refusal (score kept) or the failure. The
-    reason and the error are printed on one line (only here: what is stored is unchanged)."""
+    reason and the error are printed on one line (only here: what is stored is unchanged).
+    With the required zoom on, a rated line carries "[first N, zoom STATUS]" after "(N calls)";
+    the line's start keeps the same form, which the app window reads."""
     reason = _one_line(result["reason"])[:90] if result["status"] in ("ok", "refused") else ""
+    zoom = result.get("zoom")
+    note = f"[first {zoom['first_score']}, zoom {zoom['status']}] " if zoom else ""
     if result["status"] == "refused":
         return (f"{stem}: refused: not a photograph (score {result['score']}, "
                 f"{result['calls']} calls) {reason}")
     if result["status"] != "ok":
         return f"{stem}: FAILED {_one_line(result.get('error'))}"
     line = (f"{stem}: {result['score']} = {result['stars']} stars "
-            f"({result['calls']} calls) {reason}")
+            f"({result['calls']} calls) {note}{reason}")
     return " · ".join([line, *answer_warnings(result)])
 
 
@@ -99,6 +108,9 @@ def main(argv=None) -> int:
                         help="send no preset in this run (the folder keeps its preset)")
     parser.add_argument("--long-edge", type=int, default=PREVIEW_SETTINGS["long_edge"],
                         help="long edge in pixels of the preview sent to the model")
+    parser.add_argument("--require-detail", choices=REQUIRE_DETAIL_CHOICES, default="auto",
+                        help="required zoom: score after seeing one area closer (default auto: "
+                             "on for gemini, off for ollama)")
     args = parser.parse_args(argv)
     if args.preset_text and not args.preset:
         parser.error("--preset-text needs --preset NAME")
@@ -170,7 +182,7 @@ def main(argv=None) -> int:
 
     try:
         summary = assess_frames(store, frames, backend, on_result=show, settings=settings,
-                                memory=memory)
+                                memory=memory, require_detail=args.require_detail)
     except RateLimited as exc:
         print("stopped:", exc)
         return 3
@@ -178,6 +190,11 @@ def main(argv=None) -> int:
     print(f"run {summary.run_id}: {summary.done} assessed{refused}, {summary.cached} already done, "
           f"{summary.failed} failed, {summary.kept_rated} rated by you (kept), {summary.calls} calls; "
           f"log {summary.log_path}")
+    if summary.zoom_on:
+        # no colon and not "run ...": the app window must not read it as a photo or the summary
+        print(f"zoom done {summary.zoom_done}, no area named {summary.zoom_missing}, "
+              f"detail call failed {summary.zoom_failed}, areas shrunk {summary.zoom_shrunk}, "
+              f"areas widened {summary.zoom_widened}")
     return 0 if summary.failed == 0 else 1
 
 
