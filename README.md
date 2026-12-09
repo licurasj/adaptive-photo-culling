@@ -41,6 +41,16 @@ Then open the folder in the viewer (F5 reloads the model's answers).
 - Every model call is logged as one JSON line with the full text sent and the raw answer; images are
   logged as size and SHA-256 only, keys never.
 - Ollama must be running locally with the model pulled. Gemini needs your own API key in a file.
+- Required zoom, `--require-detail auto|on|off` (default `auto`: on with Gemini, off with Ollama;
+  `on` and `off` force it for either model). When on, the model must name one area on its first
+  look (usually the main subject, to check focus); that area is sent closer, and the answer after
+  seeing it is the final score. An area larger than the crop limit is shrunk around its centre;
+  an area smaller than 1024 px on its long side in the full-size photo is widened to that size
+  (same centre and shape, kept inside the frame), so the model never judges a tiny crop.
+  The log keeps the first-look score beside the final one; each rated line shows it after the call
+  count, as in `(2 calls) [first 62, zoom done]`, and the run ends with a zoom count line.
+  Cost: about two calls per photo, so about twice the time (and, on Gemini, about twice the
+  price) of a run without it. Answers with and without the zoom are kept apart.
 
 ## Corrections and memory (early)
 When your rating differs from the model's stars, a field appears under the model's view: type why
@@ -188,10 +198,12 @@ python -m venv .venv
 
 ### Rating from the window
 The second toolbar row runs the model without a terminal. Choose the model (Gemma, local through
-Ollama, or Gemini, paid), the memory (off, on, or compiled once a compiled version exists) and the
+Ollama, or Gemini, paid), the memory (off, on, or compiled once a compiled version exists), the
+zoom (auto, on or off, as `--require-detail`; auto is on for Gemini and off for Gemma) and the
 folder's preset, then press "Rate folder"; it reads "Stop" while the run goes on, and the stars
 appear as each photo is rated. "Rate folder" starts the same command line as above
-(`python -m photocull.pipeline FOLDER --backend ... --model ... --memory ...`) as a separate
+(`python -m photocull.pipeline FOLDER --backend ... --model ... --memory ... --require-detail ...`)
+as a separate
 process, so a run from the window sends exactly what the command line sends. A preset chosen or
 edited here is saved for the folder at once, as `python -m photocull.memory use` and `preset` do.
 "Memory…" shows the folder's preset, its rules, the preset's rules and the active compiled

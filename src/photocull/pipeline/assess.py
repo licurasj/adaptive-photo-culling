@@ -2,9 +2,15 @@
 
 Per photo: send the preview, validate the JSON answer, retry once with the validation
 error, optionally send one closer crop the model asked for (final), map the score to stars
-and store the result. Every call is one JSONL line in the run's call log holding the full
-text sent (images replaced by size and SHA-256) and the raw response; a last line per photo
-records the result shown to the user. Keys and image bytes are never written.
+and store the result. Required zoom (require_detail, effective value on): the first look must
+name one area (one validation retry if it does not); that area, shrunk to the size limit when
+larger, always goes through the same detail pass, and the answer after it is final; the
+first-look answer is logged beside it. An area whose crop would be shorter than
+ZOOM_MIN_LONG_SIDE pixels is widened to that size first. "auto" turns it on for backends whose zoom_default is
+true (Gemini) and off for the others (Ollama). Off, every call is exactly as without it.
+Every call is one JSONL line in the run's call log holding the full text sent (images
+replaced by size and SHA-256) and the raw response; a last line per photo records the result
+shown to the user. Keys and image bytes are never written.
 
 Resume: a photo with a successful assessment under the same cache key is skipped, so an
 interrupted run continues without repeating finished photos. Failed photos are tried again.
@@ -22,20 +28,29 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from photocull.imaging.prepare import PREVIEW_SETTINGS, prepare_crop, settings_key
+from photocull.imaging.prepare import (
+    PREVIEW_SETTINGS,
+    prepare_crop,
+    settings_key,
+    source_size,
+)
 from photocull.memory.rules import MemoryContext
 from photocull.pipeline.backends import TRANSPORT_ERRORS, Reply
 from photocull.pipeline.prompt import (
     CRITERIA_TEXT,
     DETAIL_TEXT,
-    PROMPT_SHA,
+    REGION_SCALE,
     SYSTEM_TEXT,
+    SYSTEM_TEXT_ZOOM,
+    ZOOM_MISSING_ERROR,
+    prompt_sha_for,
     region_fractions,
     retry_text,
     stars_for,
@@ -50,6 +65,11 @@ TRANSIENT_STATUSES = (500, 502, 503, 504)
 DETAIL_MAX_SIDE = 0.8  # a crop wider or taller than this gives under 1.25x more detail: not sent
 _EMPTY_WHY = {"", "n/a", "na", "none", "-"}
 TRANSIENT_WAITS_S = (10, 30)
+REQUIRE_DETAIL_CHOICES = ("auto", "on", "off")
+# Required zoom only: an asked area whose crop from the full-size photo would be shorter than
+# this on its long side is widened to it (same centre and shape), so the model does not judge
+# a few hundred pixels blown up. Part of the zoom-on cache key.
+ZOOM_MIN_LONG_SIDE = 1024
 
 
 class RateLimited(RuntimeError):
@@ -67,6 +87,12 @@ class RunSummary:
     kept_rated: int = 0  # already rated by the user and answered: not reassessed
     calls: int = 0
     results: list[dict] = field(default_factory=list)
+    zoom_on: bool = False  # the required zoom's effective value in this run
+    zoom_done: int = 0  # required zoom: final answer given after the crop
+    zoom_missing: int = 0  # no area named even after the retry: that answer kept
+    zoom_failed: int = 0  # the detail call gave no valid answer: first-look answer kept
+    zoom_shrunk: int = 0  # asked area larger than the limit: shrunk around its centre
+    zoom_widened: int = 0  # asked area's crop under ZOOM_MIN_LONG_SIDE: widened to it
 
 
 def _now() -> str:
@@ -78,12 +104,25 @@ def image_id_for(source_hash: str) -> str:
     return "img-" + source_hash[:10]
 
 
+def zoom_effective(choice: str, backend) -> bool:
+    """The required zoom's effective value: "on" / "off" force it, "auto" follows the backend
+    (zoom_default: on for Gemini, off for Ollama and any backend without the attribute)."""
+    if choice not in REQUIRE_DETAIL_CHOICES:
+        raise ValueError(f"require_detail must be one of {', '.join(REQUIRE_DETAIL_CHOICES)}, "
+                         f"got {choice!r}")
+    if choice == "auto":
+        return bool(getattr(backend, "zoom_default", False))
+    return choice == "on"
+
+
 def cache_key(source_hash: str, backend, settings: dict = PREVIEW_SETTINGS,
-              memory_key: str = "") -> str:
-    parts = [source_hash, settings_key(settings), PROMPT_SHA, backend.name, backend.model,
-             f"pipeline{PIPELINE_VERSION}"]
+              memory_key: str = "", zoom: bool = False) -> str:
+    parts = [source_hash, settings_key(settings), prompt_sha_for(zoom), backend.name,
+             backend.model, f"pipeline{PIPELINE_VERSION}"]
     if memory_key:  # nothing added without memory, so baseline keys stay as they were
         parts.append(f"memory{memory_key}")
+    if zoom:  # likewise: keys with the zoom off are unchanged
+        parts.append(f"require_detail-min{ZOOM_MIN_LONG_SIDE}")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:20]
 
 
@@ -95,6 +134,42 @@ def detail_skip_reason(detail: dict) -> str | None:
     if detail["why"].strip().lower() in _EMPTY_WHY:
         return "no reason given"
     return None
+
+
+def shrink_region(region: list[int]) -> list[int]:
+    """A valid box (0-1000 integers) shrunk around its centre so neither side is larger than
+    DETAIL_MAX_SIDE of the frame; it stays inside the frame. The limit itself is unchanged."""
+    max_side = round(DETAIL_MAX_SIDE * REGION_SCALE)
+    out = []
+    for low, high in ((region[0], region[2]), (region[1], region[3])):
+        if high - low > max_side:
+            low += (high - low - max_side) // 2
+            high = low + max_side
+        out.append((low, high))
+    return [out[0][0], out[1][0], out[0][1], out[1][1]]
+
+
+def widen_region(region: list[int], size: tuple[int, int],
+                 min_long_side: int = ZOOM_MIN_LONG_SIDE) -> list[int]:
+    """A valid box (0-1000 integers) of a picture size (width, height) pixels, widened around its
+    centre with its shape kept until its long side is at least min_long_side pixels; moved inward
+    to stay inside the frame. It never grows past DETAIL_MAX_SIDE of the frame on either side
+    (the existing upper limit), so on a small picture it stops at the largest such box. A box
+    already that long is returned unchanged."""
+    width, height = size
+    w_units, h_units = region[2] - region[0], region[3] - region[1]
+    long_px = max(w_units * width, h_units * height) / REGION_SCALE
+    if long_px >= min_long_side:
+        return list(region)
+    max_units = DETAIL_MAX_SIDE * REGION_SCALE
+    factor = min(min_long_side / long_px, max_units / w_units, max_units / h_units)
+    out = []
+    for low, high in ((region[0], region[2]), (region[1], region[3])):
+        side = min(math.ceil((high - low) * factor - 1e-9), int(max_units))
+        start = round((low + high) / 2 - side / 2)
+        start = min(max(start, 0), REGION_SCALE - side)
+        out.append((start, start + side))
+    return [out[0][0], out[1][0], out[0][1], out[1][1]]
 
 
 def redact_images(body):
@@ -134,9 +209,13 @@ def restore_images(body, images_by_sha: dict[str, bytes]):
 
 
 class _Run:
-    def __init__(self, store: Store, backend, run_id: str, sleep, settings: dict):
+    def __init__(self, store: Store, backend, run_id: str, sleep, settings: dict,
+                 zoom: bool = False):
         self.store, self.backend, self.run_id, self.sleep = store, backend, run_id, sleep
         self.settings = settings
+        self.zoom, self.prompt_sha = zoom, prompt_sha_for(zoom)
+        self.kept_retry = False  # set by call(): the answer returned came from the retry
+        self.first_valid = None  # set by call(): its first valid answer (with an area or not)
         store.log_dir.mkdir(parents=True, exist_ok=True)
         self.log_path = store.log_dir / f"{run_id}.jsonl"
         self.calls = 0
@@ -145,12 +224,23 @@ class _Run:
         with self.log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    def call(self, history, image_id: str, step: str, preview: dict) -> tuple[Reply, dict | None,
-                                                                               list[str], list]:
-        """One logical answer: transient retries, then one validation retry."""
+    def call(self, history, image_id: str, step: str, preview: dict, system_text: str | None = None,
+             require_area: bool = False) -> tuple[Reply, dict | None, list[str], list]:
+        """One logical answer: transient retries, then one validation retry.
+
+        Zoom runs only: system_text replaces the backend's default system text; require_area
+        sends a valid answer without an area (other than a refusal, "not_photograph") to the
+        validation retry. Such an answer is still logged as valid, with area_missing true, and if
+        no answer with an area follows, the last such answer is returned (self.kept_retry says
+        whether it was the retry)."""
         validation_retry = transient_retry = 0
+        self.first_valid = None
+        fallback = None  # (reply, answer, from the retry) of a valid answer without an area
         while True:
-            body = self.backend.build(history)
+            if system_text is None:  # zoom off: the call exactly as without the zoom
+                body = self.backend.build(history)
+            else:
+                body = self.backend.build(history, system_text)
             t0 = time.perf_counter()
             try:
                 reply = self.backend.send(body)
@@ -165,32 +255,57 @@ class _Run:
             else:
                 parsed = None
                 errors = [f"HTTP {reply.status}" if reply.status else "transport error"]
-            self.log({
+            area_missing = (require_area and parsed is not None and not parsed["detail_request"]
+                            and parsed["image_kind"] != "not_photograph")
+            record = {
                 "kind": "call", "run_id": self.run_id, "time": _now(), "image_id": image_id,
                 "step": step, "backend": self.backend.name, "model": self.backend.model,
                 "served_model": reply.served_model,
                 "model_mismatch": bool(reply.served_model and reply.served_model != self.backend.model),
-                "settings": self.backend.settings, "prompt_sha": PROMPT_SHA, "preview": preview,
+                "settings": self.backend.settings, "prompt_sha": self.prompt_sha,
+                "preview": preview,
                 "validation_retry": validation_retry, "transient_retry": transient_retry,
                 "request": redact_images(body), "http_status": reply.status,
                 "raw_response": reply.text, "answer_text": reply.answer,
                 "valid": parsed is not None, "errors": errors, "transport_error": transport_error,
                 "latency_s": round(latency, 3), "usage": reply.usage,
-            })
+            }
+            if require_area:  # zoom runs only, so call lines with the zoom off are unchanged
+                record["area_missing"] = area_missing
+            self.log(record)
             if reply.status == 429:
                 raise RateLimited(f"rate limited at {image_id}; see {self.log_path.name}")
+            if parsed is not None and self.first_valid is None:
+                self.first_valid = parsed
+            if area_missing:
+                fallback = (reply, parsed, validation_retry > 0)
+                if validation_retry >= 1:
+                    return self._give_up(reply, errors, history, fallback)
+                validation_retry += 1
+                history = self.backend.add_turn(history, reply.answer,
+                                                retry_text([ZOOM_MISSING_ERROR]))
+                continue
             if parsed is not None:
+                self.kept_retry = validation_retry > 0
                 return reply, parsed, errors, history
             if reply.status in TRANSIENT_STATUSES or reply.status is None:
                 if transient_retry < len(TRANSIENT_WAITS_S):
                     self.sleep(TRANSIENT_WAITS_S[transient_retry])
                     transient_retry += 1
                     continue
-                return reply, None, errors, history
+                return self._give_up(reply, errors, history, fallback)
             if reply.status != 200 or validation_retry >= 1:
-                return reply, None, errors, history
+                return self._give_up(reply, errors, history, fallback)
             validation_retry += 1
             history = self.backend.add_turn(history, reply.answer, retry_text(errors))
+
+    def _give_up(self, reply, errors, history, fallback):
+        """No valid answer with an area: the last valid answer without one, else none."""
+        if fallback is None:
+            return reply, None, errors, history
+        fallback_reply, answer, from_retry = fallback
+        self.kept_retry = from_retry
+        return fallback_reply, answer, [], history
 
     def log_memory(self, item: ImportedFrame, memory: MemoryContext) -> dict:
         memory_info = memory.info()
@@ -214,15 +329,34 @@ class _Run:
         calls_before = self.calls
         history = self.backend.first_turn(base64.b64encode(preview_bytes).decode(),
                                           user_text(image_id, memory.text))
-        reply, answer, errors, history = self.call(history, image_id, "first", preview)
+        if self.zoom:  # the first look must name one area (ZOOM_TEXT in place of the field line)
+            reply, answer, errors, history = self.call(history, image_id, "first", preview,
+                                                       SYSTEM_TEXT_ZOOM, require_area=True)
+        else:
+            reply, answer, errors, history = self.call(history, image_id, "first", preview)
+        first, first_from_retry = answer, self.kept_retry
+        first_seen = self.first_valid  # differs from first only when no area came after a retry
+        refused_first = answer is not None and answer["image_kind"] == "not_photograph"
         detail, note = None, None
         if answer and answer.get("detail_request"):
             detail = dict(answer["detail_request"])
-            skip = detail_skip_reason(detail)
-            if skip:
-                detail["not_sent"] = skip
+            if self.zoom and refused_first:
+                detail["not_sent"] = "not a photograph: no zoom"
+            elif self.zoom:  # always sent: shrunk to the limit instead of skipped
+                asked = detail["region"]
+                sent = shrink_region(asked)
+                shrunk = sent != asked
+                if not shrunk:
+                    sent = widen_region(asked, source_size(item.frame))
+                detail |= {"asked_region": asked, "sent_region": sent, "shrunk": shrunk,
+                           "widened": not shrunk and sent != asked}
+            else:
+                skip = detail_skip_reason(detail)
+                if skip:
+                    detail["not_sent"] = skip
         if detail and not detail.get("not_sent"):
-            crop = prepare_crop(item.frame, region_fractions(detail["region"]), self.settings)
+            region = detail.get("sent_region", detail["region"])
+            crop = prepare_crop(item.frame, region_fractions(region), self.settings)
             detail["crop"] = {"size": [crop.width, crop.height], "bytes": len(crop.jpeg),
                               "sha256": hashlib.sha256(crop.jpeg).hexdigest()}
             history = self.backend.add_turn(history, reply.answer, DETAIL_TEXT,
@@ -235,11 +369,20 @@ class _Run:
                     detail["second_request_ignored"] = answer2["detail_request"]
                     note = "second detail request ignored; check by hand"
                 answer, reply = answer2, reply2
+        zoom = None
+        if self.zoom and first is not None:
+            zoom = self._zoom_record(first, first_from_retry, refused_first, detail, answer,
+                                     first_seen)
+            if zoom["status"] == "missing":
+                note = f"zoom missing: no area named; {zoom['kept_answer']} answer kept"
+            elif zoom["status"] == "failed":
+                note = "zoom failed: " + note
         result = {
             "source_hash": item.source_hash,
-            "cache_key": cache_key(item.source_hash, self.backend, self.settings, memory.key),
+            "cache_key": cache_key(item.source_hash, self.backend, self.settings, memory.key,
+                                   self.zoom),
             "run_id": self.run_id, "backend": self.backend.name, "model": self.backend.model,
-            "served_model": reply.served_model, "prompt_sha": PROMPT_SHA,
+            "served_model": reply.served_model, "prompt_sha": self.prompt_sha,
             "preview_key": settings_key(self.settings), "preview_source": preview_row["source"],
             "calls": self.calls - calls_before, "log_path": str(self.log_path),
             # what was actually sent, so a later correction does not depend on current state
@@ -260,44 +403,80 @@ class _Run:
                        "instruction_text": int(answer["instruction_text"]),
                        "detail_request": json.dumps(detail) if detail else None, "error": note}
         self.store.record_assessment(**result)
+        if self.zoom:
+            result["zoom"] = zoom  # logged and returned, not a store column
         self.log({"kind": "result", "time": _now(), "image_id": image_id,
                   "file": item.frame.stem, **result})
         return result
 
+    @staticmethod
+    def _zoom_record(first, first_from_retry, refused_first, detail, final, first_seen) -> dict:
+        """First look beside final answer. status: done (final answer after the crop), missing
+        (no area named, even after the retry), failed (the detail call gave no valid answer),
+        refused (first look "not_photograph": no zoom call, not counted as missing). When
+        missing, first_* is the original first look and kept_answer says which answer was kept."""
+        if refused_first:
+            status = "refused"
+        elif detail is None:
+            status = "missing"
+        elif final is first:
+            status = "failed"
+        else:
+            status = "done"
+        kept = "zoom" if status == "done" else ("first look retry" if first_from_retry
+                                                 else "first look")
+        if status == "missing" and first_seen is not None:
+            first = first_seen
+        return {"status": status, "kept_answer": kept, "first_score": first["score"],
+                "first_stars": None if refused_first else stars_for(first["score"]),
+                "first_reason": first["reason"], "first_uncertain": first["uncertain"],
+                "asked_region": detail.get("asked_region") if detail else None,
+                "sent_region": detail.get("sent_region") if detail else None,
+                "shrunk": bool(detail and detail.get("shrunk")),
+                "widened": bool(detail and detail.get("widened")),
+                "final_score": final["score"], "final_reason": final["reason"]}
+
 
 def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id: str | None = None,
                   on_result=None, sleep=time.sleep, memory=None,
-                  settings: dict = PREVIEW_SETTINGS) -> RunSummary:
+                  settings: dict = PREVIEW_SETTINGS, require_detail: str = "auto") -> RunSummary:
     """Assess each frame that has no successful answer under the current cache key.
 
     memory: None (baseline: nothing added) or a callable returning the MemoryContext for the
     next photo; it is asked again per photo, so rules saved during a run apply to later photos.
-    settings: the model preview settings (the frames must be imported with the same)."""
+    settings: the model preview settings (the frames must be imported with the same).
+    require_detail: the required zoom, "auto" (on for Gemini, off for Ollama), "on" or "off";
+    both the chosen and the effective value are in the run header."""
     run_id = run_id or (f"{backend.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-"
                         f"{uuid.uuid4().hex[:6]}")
-    run = _Run(store, backend, run_id, sleep, settings)
-    summary = RunSummary(run_id, run.log_path)
+    zoom = zoom_effective(require_detail, backend)
+    run = _Run(store, backend, run_id, sleep, settings, zoom)
+    prompt_sha = run.prompt_sha
+    summary = RunSummary(run_id, run.log_path, zoom_on=zoom)
     first = memory() if memory else MemoryContext()
     run.log({"kind": "run", "run_id": run_id, "time": _now(), "backend": backend.name,
-             "model": backend.model, "settings": backend.settings, "prompt_sha": PROMPT_SHA,
+             "model": backend.model, "settings": backend.settings, "prompt_sha": prompt_sha,
              "system_text": SYSTEM_TEXT, "criteria_text": CRITERIA_TEXT, "frames": len(frames),
              "preview_settings": settings, "memory_on": first.on, "preset": first.preset_name,
              "preset_text": first.preset_text}
             # compiled mode only, so off/on run headers stay exactly as before T-19
             | ({"memory_mode": first.mode_name,
                 "compiled_versions": first.compiled_info()["compiled_versions"]}
-               if first.mode == "compiled" else {}))
+               if first.mode == "compiled" else {})
+            | {"require_detail": require_detail,
+               "require_detail_effective": "on" if zoom else "off"}
+            | ({"zoom_system_text": SYSTEM_TEXT_ZOOM} if zoom else {}))
     preview_key = settings_key(settings)
     for item in frames:
         kept = (store.ok_assessment(item.source_hash, backend.name, backend.model, preview_key,
-                                    PROMPT_SHA)
+                                    prompt_sha)
                 if item.rating != 0 else None)
         if kept is not None:
             summary.kept_rated += 1  # reviewed: its answer and rating are left alone
             run.log_skipped(item, "kept_rated", kept["id"])
             continue
         context = memory() if memory else MemoryContext()
-        key = cache_key(item.source_hash, backend, settings, context.key)
+        key = cache_key(item.source_hash, backend, settings, context.key, zoom)
         cached = store.assessment_for_cache_key(key)
         if cached is not None:
             summary.cached += 1
@@ -307,7 +486,7 @@ def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id:
         if row is None or not Path(row["path"]).exists():
             run.log_memory(item, context)
             result = {"source_hash": item.source_hash, "cache_key": key, "run_id": run_id,
-                      "backend": backend.name, "model": backend.model, "prompt_sha": PROMPT_SHA,
+                      "backend": backend.name, "model": backend.model, "prompt_sha": prompt_sha,
                       "preview_key": preview_key, "preview_source": "none",
                       "status": "failed", "calls": 0, "log_path": str(run.log_path),
                       "error": f"no preview: {item.error or 'not prepared'}"}
@@ -321,6 +500,13 @@ def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id:
             summary.refused += result["status"] == "refused"
         else:
             summary.failed += 1
+        zoom_info = result.get("zoom")
+        if zoom_info:
+            summary.zoom_done += zoom_info["status"] == "done"
+            summary.zoom_missing += zoom_info["status"] == "missing"
+            summary.zoom_failed += zoom_info["status"] == "failed"
+            summary.zoom_shrunk += zoom_info["shrunk"]
+            summary.zoom_widened += zoom_info["widened"]
         if on_result:
             on_result(item, result)
     summary.calls = run.calls

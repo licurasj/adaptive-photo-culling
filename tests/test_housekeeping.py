@@ -419,7 +419,9 @@ HEADER_VALUES = {
     "criteria_text": "d4ab7b7d5167bc69c68ffb5728ad001f8b5656575de507d732de9a46c6470dc5",
     "frames": 3, "preview_settings": {"version": 1, "long_edge": 1024, "quality": 85,
                                       "resample": "lanczos", "exif_transpose": True,
-                                      "metadata": "stripped"}}
+                                      "metadata": "stripped"},
+    # the command line's default required zoom: auto, so off on this Ollama-type backend
+    "require_detail": "auto", "require_detail_effective": "off"}
 
 
 def fixed(record):
@@ -443,7 +445,9 @@ def preview_shas(store, frames):
 
 HEADER_BEFORE_T19 = {"kind", "run_id", "time", "backend", "model", "settings", "prompt_sha",
                      "system_text", "criteria_text", "frames", "preview_settings", "memory_on",
-                     "preset", "preset_text"}
+                     "preset", "preset_text",
+                     # the required zoom's chosen and effective value, in every run header
+                     "require_detail", "require_detail_effective"}
 
 
 def test_memory_off_and_on_are_unchanged(store, folder, monkeypatch):
