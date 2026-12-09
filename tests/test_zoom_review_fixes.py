@@ -186,7 +186,7 @@ def test_4_edge_area_gives_a_crop_inside_the_frame(tmp_path, size, edge):
         assert 0 <= start < end <= n
 
 
-def test_4_codex_case_right_edge_of_narrow_frame():
+def test_4_right_edge_of_narrow_frame():
     assert _pixel_span(0.999, 1.0, 480) == (479, 480)
     assert _pixel_span(0.0, 0.001, 480) == (0, 1)
 
