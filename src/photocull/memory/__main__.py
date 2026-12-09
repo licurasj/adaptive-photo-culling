@@ -40,6 +40,23 @@ from photocull.store.db import Store
 DEFAULT_MODELS = {"gemini": "gemini-3.8-flash", "ollama": "gemma4:26b"}
 
 
+def _print(*parts, file=None, **kwargs) -> None:
+    """print, with text the output stream cannot encode (a console's code page, or a lone
+    surrogate) written as backslash escapes (final review 3, L8): the stored text stays as
+    it is, and a command that has saved something never fails while saying so."""
+    stream = file if file is not None else sys.stdout
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    sep = kwargs.pop("sep", None)
+    text = (" " if sep is None else sep).join(str(p) for p in parts)
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        text = text.encode(encoding, "backslashreplace").decode(encoding)
+    except LookupError:  # an encoding name Python does not know: leave it to the stream
+        pass
+    print(text, file=stream, **kwargs)
+
+
 def _scope(args, parser) -> tuple[str, str] | None:
     if args.folder is not None and args.preset:
         parser.error("give a FOLDER or --preset NAME, not both")
@@ -51,47 +68,47 @@ def _scope(args, parser) -> tuple[str, str] | None:
 
 
 def _show_version(v: dict, active: bool, full: bool) -> None:
-    print(f"version #{v['id']} [{v['status']}] {v['scope']}: {v['scope_key']}"
+    _print(f"version #{v['id']} [{v['status']}] {v['scope']}: {v['scope_key']}"
           f"{' (active)' if active else ''}\n  created {v['created_at']} | {v['backend']} "
           f"{v['model']} | prompt {v['prompt_sha']} | {v['calls']} call(s)\n"
           f"  corrections used: {', '.join(f'#{i}' for i in json.loads(v['correction_ids']))}"
           f" | left out (rule off, deleted or replaced): "
           f"{', '.join(f'#{i}' for i in json.loads(v['excluded_ids'])) or 'none'}")
     if v["error"]:
-        print(f"  error: {v['error']}")
+        _print(f"  error: {v['error']}")
     if v["output"]:
         out = json.loads(v["output"])
         if out.get("empty"):
-            print(f"  {out['empty']}")
+            _print(f"  {out['empty']}")
         heading = ("Text sent to the assessing model" if v["status"] == "ok" else
                    f"Text it would have sent ({v['status']}: never sent)")
-        print(f"\n{heading}:\n" + (v["rendered"] or "(empty: no rules)"))
-        print("\nRules:")
+        _print(f"\n{heading}:\n" + (v["rendered"] or "(empty: no rules)"))
+        _print("\nRules:")
         for r in out["rules"]:
-            print(f"  [{r['kind']}] {r['statement']}\n    types: {', '.join(r['image_types'])}"
+            _print(f"  [{r['kind']}] {r['statement']}\n    types: {', '.join(r['image_types'])}"
                   f" | elements: {', '.join(r['elements'])}\n    applies when: "
                   f"{r['applies_when']}\n    evidence: "
                   f"{', '.join(f'#{i}' for i in r['correction_ids'])}")
-        print("Notes (never sent):")
+        _print("Notes (never sent):")
         for n in out["notes"]:
-            print(f"  {', '.join(f'#{i}' for i in n['correction_ids'])}: {n['text']}")
-        print("Changes:")
+            _print(f"  {', '.join(f'#{i}' for i in n['correction_ids'])}: {n['text']}")
+        _print("Changes:")
         for c in out["changes"]:
-            print(f"  {c['action']} {', '.join(f'#{i}' for i in c['correction_ids'])}: "
+            _print(f"  {c['action']} {', '.join(f'#{i}' for i in c['correction_ids'])}: "
                   f"{c['why']}")
         if out.get("named"):  # versions stored before the name check was dropped (U6)
-            print("Rules that name a file or folder (kept and sent; the prompt forbids it):")
+            _print("Rules that name a file or folder (kept and sent; the prompt forbids it):")
             for n in out["named"]:
-                print(f"  rule {n['rule']}: {', '.join(n['names'])}")
+                _print(f"  rule {n['rule']}: {', '.join(n['names'])}")
         if out.get("uncited_ids"):
-            print(f"Corrections not cited anywhere: "
+            _print(f"Corrections not cited anywhere: "
                   f"{', '.join(f'#{i}' for i in out['uncited_ids'])}")
     if full:
-        print("\nInput sent:\n" + v["input"])
+        _print("\nInput sent:\n" + v["input"])
         for i, raw in enumerate(json.loads(v["raw_answers"]), 1):
             if isinstance(raw, str):  # kept as received: may hold a lone surrogate (K4)
                 raw = raw.encode("utf-8", "backslashreplace").decode("utf-8")
-            print(f"\nRaw answer {i}:\n{raw}")
+            _print(f"\nRaw answer {i}:\n{raw}")
 
 
 def main(argv=None) -> int:
@@ -134,10 +151,10 @@ def main(argv=None) -> int:
         where = "" if args.all else "WHERE state='active'"
         rows = store.execute(f"SELECT * FROM rules {where} ORDER BY scope, scope_key, created_at, id")
         for r in rows:
-            print(f"#{r['id']} [{r['state']}] {r['scope']}: {r['scope_key']} | v{r['version']} | "
+            _print(f"#{r['id']} [{r['state']}] {r['scope']}: {r['scope_key']} | v{r['version']} | "
                   f"correction #{r['correction_id']} | created {r['created_at']} | "
                   f"changed {r['changed_at'] or '-'}\n    {r['text']}")
-        print(f"{len(rows)} rule(s)")
+        _print(f"{len(rows)} rule(s)")
     elif args.command == "corrections":
         # Corrections (and removals of older stores) in time order; in the same second a
         # removal comes after the correction it followed and before later ones.
@@ -151,13 +168,13 @@ def main(argv=None) -> int:
             if kind == "removal":
                 rules = json.loads(r["rule_ids"])
                 off = ", ".join(f"#{i}" for i in rules) if rules else "none"
-                print(f"removal #{r['id']} {r['created_at']} {r['file']}: decision removed "
+                _print(f"removal #{r['id']} {r['created_at']} {r['file']}: decision removed "
                       f"by an earlier build (rules switched off: {off})")
                 continue
             model = ("no model answer" if r["model_stars"] is None
                      else f"model {r['model_stars']} ({r['model_score']})")
             before = "" if r["previous_stars"] is None else f"was {r['previous_stars']}, "
-            print(f"#{r['id']} {r['created_at']} {r['file']}: {model} -> user "
+            _print(f"#{r['id']} {r['created_at']} {r['file']}: {model} -> user "
                   f"{before}now {r['user_stars']} | "
                   f"preset {r['preset_name'] or '-'}")
             for e in events(store, r["id"]):
@@ -170,16 +187,16 @@ def main(argv=None) -> int:
                               f" -> rule #{e['rule_id']} on" if e["rule_id"] else ""),
                           "deleted": (f"rule #{e['rule_id']} deleted" if e["rule_id"]
                                       else "unsaved reason deleted")}
-                print(f"    {e['created_at']} {detail[e['kind']]}")
+                _print(f"    {e['created_at']} {detail[e['kind']]}")
     elif args.command == "preset":
         store.set_preset(args.name, args.text)
-        print(f"preset {args.name!r} saved")
+        _print(f"preset {args.name!r} saved")
     elif args.command == "use":
         name = None if args.name == "-" else args.name
         if name and store.preset_text(name) is None:
             parser.error(f"no preset named {name!r}; create it with: preset {name} \"TEXT\"")
         store.use_preset(folder_key(args.folder), name)
-        print(f"{folder_key(args.folder)}: preset {name or 'none'}")
+        _print(f"{folder_key(args.folder)}: preset {name or 'none'}")
     elif args.command == "compile":
         model = args.model or DEFAULT_MODELS[args.backend]
 
@@ -195,29 +212,29 @@ def main(argv=None) -> int:
         try:
             result = hk.compile_scope(store, backend, *scope)
         except hk.NothingToCompile as exc:
-            print(exc, file=sys.stderr)
+            _print(exc, file=sys.stderr)
             store.close()
             return 1
         if not result.new:
-            print(f"version #{result.version_id} for {scope[0]} {scope[1]} is already active "
+            _print(f"version #{result.version_id} for {scope[0]} {scope[1]} is already active "
                   f"and empty; nothing recorded\n{result.output['empty']}")
             store.close()
             return 0
         if result.status == "superseded":  # U11, K2
             active = hk.active_version(store, *scope)
             reason = result.error.removeprefix("superseded: ")
-            print(f"compile superseded: version #{result.version_id} kept, not active "
+            _print(f"compile superseded: version #{result.version_id} kept, not active "
                   f"({result.calls} call(s)); {reason}; the active version is "
                   f"{'#' + str(active['id']) if active else 'none'}", file=sys.stderr)
             store.close()
             return 1
         if result.status != "ok":
-            print(f"compile failed (version #{result.version_id} kept, not active; "
+            _print(f"compile failed (version #{result.version_id} kept, not active; "
                   f"{result.calls} call(s)): {result.error}", file=sys.stderr)
             store.close()
             return 1
         out = result.output
-        print(f"version #{result.version_id} active for {scope[0]} {scope[1]}: "
+        _print(f"version #{result.version_id} active for {scope[0]} {scope[1]}: "
               f"{len(out['rules'])} rule(s), {len(out['notes'])} note(s), "
               f"{len(out['changes'])} change(s), {result.calls} call(s)\n"
               + (f"{out['empty']}\n" if out.get("empty") else "")
@@ -230,34 +247,34 @@ def main(argv=None) -> int:
                 active = hk.active_version(store, v["scope"], v["scope_key"])
                 mark = " (active)" if active and active["id"] == v["id"] else ""
                 rules = len(json.loads(v["output"])["rules"]) if v["output"] else 0
-                print(f"#{v['id']} [{v['status']}] {v['scope']}: {v['scope_key']}{mark} | "
+                _print(f"#{v['id']} [{v['status']}] {v['scope']}: {v['scope_key']}{mark} | "
                       f"created {v['created_at']} | {v['backend']} {v['model']} | "
                       f"{len(json.loads(v['correction_ids']))} correction(s) -> {rules} rule(s)")
-            print(f"{len(rows)} version(s)")
+            _print(f"{len(rows)} version(s)")
             changes = [e for e in hk.events(store)
                        if scope is None or (e["scope"], e["scope_key"]) == scope]
             if changes:
-                print("Activations, oldest first:")
+                _print("Activations, oldest first:")
             for e in changes:
                 before = f" (was #{e['previous_id']})" if e["previous_id"] else ""
-                print(f"  {e['created_at']} {e['scope']}: {e['scope_key']} | "
+                _print(f"  {e['created_at']} {e['scope']}: {e['scope_key']} | "
                       f"{e['kind']} #{e['version_id']}{before}")
         elif args.action == "show":
             v = hk.version(store, args.id)
             if v is None:
-                print(f"no compiled version #{args.id}", file=sys.stderr)
+                _print(f"no compiled version #{args.id}", file=sys.stderr)
                 store.close()
                 return 1
             active = hk.active_version(store, v["scope"], v["scope_key"])
             _show_version(v, bool(active and active["id"] == v["id"]), args.full)
         elif args.action == "restore":
             if not hk.restore(store, args.id):
-                print(f"version #{args.id} does not exist, failed or was superseded; nothing "
+                _print(f"version #{args.id} does not exist, failed or was superseded; nothing "
                       f"restored", file=sys.stderr)
                 store.close()
                 return 1
             v = hk.version(store, args.id)
-            print(f"version #{args.id} is active for {v['scope']} {v['scope_key']}")
+            _print(f"version #{args.id} is active for {v['scope']} {v['scope_key']}")
     store.close()
     return 0
 

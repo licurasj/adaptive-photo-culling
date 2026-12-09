@@ -1223,3 +1223,52 @@ def test_not_this_time_after_a_delete_opens_the_change_again(store, folder):
     state = memory.correction(store, cid)
     assert (state["state"], state["text"], state["applies_to"]) == (
         "active", "mist instead", "folder")
+
+
+def _rule_row(store, rule_id):
+    row = store.execute("SELECT text, scope, version, state FROM rules WHERE id=?", (rule_id,))[0]
+    return tuple(row)
+
+
+def test_a_second_draft_equal_to_the_rule_keeps_the_rules_own_scope(store, folder):
+    """Final review 3, L1: a saved project rule; "not this time" with a different draft; then
+    again with the rule's own text ticked preset only; undo. The rule keeps its own text, so
+    it keeps its own scope and version, as on main (the draft's tick went with the draft)."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "Shadows are dark.")
+    memory.mark_one_off(store, cid, draft="Wires cross the sky.", scope="both")
+    memory.mark_one_off(store, cid, draft="Shadows are dark.", scope="preset")
+    assert memory.clear_one_off(store, cid) == rule
+    assert _rule_row(store, rule) == ("Shadows are dark.", "project", 1, "active")
+    state = memory.correction(store, cid)
+    assert (state["applies_to"], state["scope"]) == ("both", "project")
+    sent = memory.context_for(store, folder, on=True, preset="")  # --no-preset
+    assert [r["text"] for r in sent.rules] == ["Shadows are dark."]
+
+
+def test_a_waiting_tick_while_already_off_is_not_kept(store, folder):
+    """L1 (final review): the waiting tick of Z1 exists beside an active saved
+    reason only. While the change is already off, a one-off call without a new draft but
+    with another tick writes nothing extra, so undo gives main's rule (here the draft's)."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "Shadows are dark.")
+    memory.mark_one_off(store, cid, draft="Wires cross the sky.", scope="preset")
+    memory.mark_one_off(store, cid, draft=None, scope="folder")
+    assert [e["kind"] for e in memory.events(store, cid)] == ["reason", "one_off", "one_off"]
+    assert memory.clear_one_off(store, cid) == rule
+    assert _rule_row(store, rule) == ("Wires cross the sky.", "preset", 2, "active")
+
+
+def test_after_an_undone_draft_a_switch_off_and_on_keeps_the_drafts_scope(store, folder):
+    """L1 (final review, with a history switch): a draft ticked preset only became the rule on
+    undo; switching the change off and on again keeps that rule's scope, as on main, and
+    housekeeping reads the draft's tick."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "Shadows are dark.")
+    memory.mark_one_off(store, cid, draft="Wires cross the sky.", scope="preset")
+    memory.clear_one_off(store, cid)
+    memory.mark_one_off(store, cid)  # a history line's switch: no draft, no tick
+    memory.mark_one_off(store, cid, draft="Wires cross the sky.", scope="both")
+    assert memory.clear_one_off(store, cid) == rule
+    assert _rule_row(store, rule) == ("Wires cross the sky.", "preset", 2, "active")
+    assert memory.correction(store, cid)["applies_to"] == "preset"

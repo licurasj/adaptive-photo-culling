@@ -1694,13 +1694,14 @@ def test_text_that_cannot_be_stored_twice_is_a_failed_version(store, folder, esc
 
 
 def _main_like_store(data, folder):
-    """A store as main makes it: the T-19 compiled tables are dropped (with their triggers and
+    """A store as main makes it: the T-19 tables (compiled memory, correction frames) are dropped (with their triggers and
     index); everything else as the app writes it."""
     from photocull.store.db import Store
     s = Store(data)
     run(s, folder)
     s.execute("DROP TABLE compiled_memory_events")
     s.execute("DROP TABLE compiled_memory")
+    s.execute("DROP TABLE correction_frames")
     s.close()
 
 
@@ -1739,3 +1740,268 @@ def test_compiled_run_on_a_store_with_a_version_still_runs(store, folder, monkey
                                        *flags)
     assert code == 0 and log[0]["compiled_versions"] == cv(preset=preset_v, project=project_v)
     assert texts and all("Wires across the sky lower a photo." in t for t in texts)
+
+
+# ---- final review 3 (L2, L3, L4, L8) ----
+
+def test_a_restore_back_to_the_starting_version_during_a_compile_wins(store, folder):
+    """L2: #1 active; a compile starts; on another connection #2 is compiled and #1 restored
+    while the model answers. Input and active id match the start again, but the restore is a
+    newer decision: the slow answer is kept as superseded and #1 stays active."""
+    from photocull.store.db import Store
+    frames, _, _ = run(store, folder)
+    cid, _ = correct(store, folder, frames[0], 3, "Too dark in the shadows")
+    key = memory.folder_key(folder)
+    good_answer = always(answer(rules=[a_rule([cid])]))
+    first = hk.compile_scope(store, FakeText(good_answer), "project", key)
+    other = Store(store.data_dir)
+    try:
+        def slow(body, n):
+            second = hk.compile_scope(other, FakeText(good_answer), "project", key)
+            assert second.status == "ok" and hk.restore(other, first.version_id)
+            return 200, answer(rules=[a_rule([cid])])
+
+        stale = hk.compile_scope(store, FakeText(slow), "project", key)
+    finally:
+        other.close()
+    assert stale.status == "superseded" and "restored" in stale.error
+    assert hk.active_version(store, "project", key)["id"] == first.version_id
+    assert [e["kind"] for e in hk.events(store)] == ["compiled", "compiled", "restored"]
+
+
+def _correct_frame(store, folder, item, stars, previous=None):
+    """A correction as the viewer records it: with all files of the photo's frame."""
+    return memory.record_correction(store, source_hash=item.source_hash, folder=folder,
+                                    file=item.frame.stem, user_stars=stars,
+                                    assessment_id=store.latest_assessment(
+                                        [item.source_hash])["id"],
+                                    previous=previous, frame_hashes=item.lookup_hashes)
+
+
+def _groups(store, folder):
+    data = hk.build_input(store, "project", memory.folder_key(folder))
+    return [[c["id"] for c in p["corrections"]] for p in data.photos]
+
+
+def test_a_removed_photo_and_a_different_one_with_the_same_stem_stay_apart(store, tmp_path):
+    """L3 (final review 3, first scenario): IMG.JPG corrected, removed; a different IMG.jpeg
+    imported and corrected in the same folder. Both file rows stay in the store, but each
+    correction recorded its own photo's files, so they are two photos."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    make_jpeg(folder / "IMG.JPG", size=(1200, 800), color=(220, 30, 30))
+    frames, _, _ = run(store, folder)
+    first = _correct_frame(store, folder, frames[0], 2)
+    (folder / "IMG.JPG").unlink()
+    make_jpeg(folder / "IMG.jpeg", size=(1000, 700), color=(30, 30, 220))
+    frames2, _, _ = run(store, folder)
+    assert frames2[0].source_hash != frames[0].source_hash
+    second = _correct_frame(store, folder, frames2[0], 5)
+    assert _groups(store, folder) == [[first], [second]]
+
+
+def test_two_contents_of_one_name_are_not_joined_through_another_folder(store, tmp_path):
+    """L3 (second scenario): IMG_1.JPG corrected, replaced by a different photo and corrected
+    again; another folder holds both contents as the JPEG and RAW of one frame. The two
+    corrections recorded different files, so they stay two photos."""
+    import os
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    make_jpeg(folder / "IMG_1.JPG", size=(1200, 800), color=(200, 30, 30))
+    frames, _, _ = run(store, folder)
+    first = _correct_frame(store, folder, frames[0], 2)
+    make_jpeg(folder / "IMG_1.JPG", size=(1000, 700), color=(30, 30, 200))
+    os.utime(folder / "IMG_1.JPG", ns=(1_000_000_000, 1_000_000_000))
+    frames2, _, _ = run(store, folder)
+    second = _correct_frame(store, folder, frames2[0], 5)
+    other = memory.folder_key(tmp_path / "other")
+    store.record_file(other, "X.JPG", 10, 1, "jpeg", frames[0].source_hash)
+    store.record_file(other, "X.CR2", 10, 1, "raw", frames2[0].source_hash)
+    assert _groups(store, folder) == [[first], [second]]
+
+
+def test_a_raw_and_jpeg_story_stays_one_photo_after_the_raw_slot_changes(store, tmp_path):
+    """L3 (third scenario): a RAW correction, then a correction of its paired JPEG (recorded
+    with both files); the RAW's files-table row is then overwritten by other content. The two
+    corrections still share the RAW recorded with them: one photo."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    key = memory.folder_key(folder)
+    raw_hash, jpeg_hash = "r" * 64, "j" * 64
+    for name, kind, digest in (("IMG_3.CR2", "raw", raw_hash), ("IMG_3.JPG", "jpeg", jpeg_hash)):
+        store.record_file(key, name, 10, 1, kind, digest)
+    ids = {}
+    for digest in (raw_hash, jpeg_hash):
+        ids[digest] = store.record_assessment(
+            source_hash=digest, cache_key=f"k-{digest[0]}", run_id="r", backend="ollama",
+            model="m", prompt_sha="p", preview_key="v", preview_source="jpeg", status="ok",
+            score=72, stars=4, reason="Sharp", uncertain=0, calls=1, log_path="x.jsonl")
+    a = memory.record_correction(store, source_hash=raw_hash, folder=folder, file="IMG_3",
+                                 user_stars=2, assessment_id=ids[raw_hash], previous=0,
+                                 frame_hashes=[raw_hash])
+    b = memory.record_correction(store, source_hash=jpeg_hash, folder=folder, file="IMG_3",
+                                 user_stars=4, assessment_id=ids[jpeg_hash], previous=2,
+                                 frame_hashes=[jpeg_hash, raw_hash])
+    store.record_file(key, "IMG_3.CR2", 11, 2, "raw", "x" * 64)  # the RAW slot overwritten
+    assert _groups(store, folder) == [[a, b]]
+
+
+def test_corrections_from_before_the_photo_record_join_only_on_the_same_content(store,
+                                                                                tmp_path):
+    """L3 fallback (Lucas, 2026-12-08): corrections saved before photo identities were
+    recorded are joined only when their source hash is the same; a RAW and its JPEG among
+    them stay apart (not guessed from the files table)."""
+    folder = tmp_path / "shoot"
+    folder.mkdir()
+    key = memory.folder_key(folder)
+    raw_hash, jpeg_hash = "r" * 64, "j" * 64
+    for name, kind, digest in (("IMG_3.CR2", "raw", raw_hash), ("IMG_3.JPG", "jpeg", jpeg_hash)):
+        store.record_file(key, name, 10, 1, kind, digest)
+    ids = []
+    for digest, stars in ((raw_hash, 2), (raw_hash, 3), (jpeg_hash, 4)):
+        ids.append(store.execute(
+            "INSERT INTO corrections (created_at, source_hash, folder, file, user_stars) "
+            "VALUES (?,?,?,?,?) RETURNING id",
+            ("2026-12-07T10:00:00+00:00", digest, key, "IMG_3", stars))[0]["id"])
+    assert _groups(store, folder) == [[ids[0], ids[1]], [ids[2]]]
+
+
+def test_a_correction_records_its_photos_files_and_nothing_else_changes(store, folder):
+    """L3: the photo's files are recorded in their own table when the correction is made;
+    the correction row and its memory-write record are as before (plain memory unchanged)."""
+    frames, _, _ = run(store, folder)
+    cid = _correct_frame(store, folder, frames[0], 2)
+    rows = store.execute("SELECT correction_id, hashes FROM correction_frames")
+    assert [(r["correction_id"], json.loads(r["hashes"])) for r in rows] == [
+        (cid, frames[0].lookup_hashes)]
+    columns = [r[1] for r in store.execute("PRAGMA table_info(corrections)")]
+    assert "hashes" not in columns and "frame" not in " ".join(columns)
+    written = [json.loads(x) for x in (store.memory_log_dir / memory.WRITES_LOG)
+               .read_text(encoding="utf-8").splitlines()]
+    assert [w["action"] for w in written] == ["correction"]
+
+
+def _preset_only_setup(store, folder):
+    """A folder with no compiled version of its own whose preset has an active version."""
+    store.set_preset("landscape", "Prefer wide views.")
+    key = memory.folder_key(folder)
+    store.use_preset(key, "landscape")
+    frames, _, _ = run(store, folder)
+    cid, _ = correct(store, folder, frames[0], 1, "Wires spoil it", scope="preset")
+    preset = hk.compile_scope(store, FakeText(always(answer(rules=[a_rule(
+        [cid], "Wires across the sky lower a photo.")]))), "preset", "landscape")
+    assert preset.status == "ok" and hk.active_version(store, "project", key) is None
+    return key, preset.version_id
+
+
+@pytest.mark.parametrize("after", range(1, 9))
+def test_compiled_context_is_one_consistent_read(store, folder, after):
+    """L4 (second interleaving): the folder's preset assignment is cleared on another
+    connection after the n-th read compiled_context makes. Whatever n, the context is either
+    refused (NoCompiledMemory) or complete: never empty text with compiled_versions []."""
+    from photocull.store.db import Store
+    key, preset_v = _preset_only_setup(store, folder)
+    other = Store(store.data_dir)
+    real = store.execute
+    count = [0]
+
+    def execute(sql, params=()):
+        rows = real(sql, params)
+        count[0] += 1
+        if count[0] == after:
+            other.use_preset(key, None)
+        return rows
+
+    store.execute = execute
+    try:
+        ctx = hk.compiled_context(store, folder)
+    except hk.NoCompiledMemory:
+        return
+    finally:
+        store.execute = real
+        other.close()
+    assert ctx.compiled_info()["compiled_versions"] == cv(preset=preset_v)
+    assert "Wires across the sky lower a photo." in ctx.text
+
+
+def test_compiled_run_losing_its_preset_after_the_check_refuses(store, folder, monkeypatch,
+                                                                capsys):
+    """L4 (first interleaving): the read-only check passes, then another process clears the
+    folder's preset before the run opens the store: the run refuses as documented (exit 2,
+    the same message), sends nothing and saves no preset given on the command line."""
+    from photocull.store.db import Store
+    key, _ = _preset_only_setup(store, folder)
+    real = pipeline_main._compiled_preflight
+
+    def preflight(data_dir, args):
+        result = real(data_dir, args)
+        other = Store(data_dir)
+        other.use_preset(key, None)
+        other.close()
+        return result
+
+    monkeypatch.setattr(pipeline_main, "_compiled_preflight", preflight)
+    backend = FakeBackend(ok(score=70))
+    monkeypatch.setattr(pipeline_main, "Ollama", lambda model: backend)
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        pipeline_main.main([str(folder), "--data", str(store.data_dir), "--memory",
+                            "compiled"])
+    assert exc.value.code == 2 and backend.sent == []
+    assert "no active compiled memory for this project" in capsys.readouterr().err
+
+
+def _cp1252_stdout(monkeypatch):
+    import io
+    import sys
+    stream = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="strict")
+    monkeypatch.setattr(sys, "stdout", stream)
+    return stream
+
+
+def _read(stream) -> str:
+    stream.flush()
+    return stream.buffer.getvalue().decode("cp1252")
+
+
+def test_compile_prints_safely_on_a_console_that_cannot_show_the_text(store, folder,
+                                                                     monkeypatch):
+    """L8: a statement the console encoding cannot show (cp1252, strict): the version is saved
+    and active once, the command exits 0 and prints the text escaped; the stored text keeps
+    the characters."""
+    import photocull.memory.__main__ as cli
+    frames, _, _ = run(store, folder)
+    cid, _ = correct(store, folder, frames[0], 3, "Too dark in the shadows")
+    monkeypatch.setattr(cli, "Ollama", lambda model: FakeText(always(answer(rules=[a_rule(
+        [cid], "A grey 天空 lowers a photo.")]))))
+    out = _cp1252_stdout(monkeypatch)
+    code = memory_cli(["--data", str(store.data_dir), "compile", str(folder), "--backend",
+                       "ollama"])
+    assert code == 0
+    text = _read(out)
+    assert "\\u5929\\u7a7a" in text
+    stored = hk.versions(store)
+    assert len(stored) == 1 and "天空" in stored[0]["rendered"]
+    out = _cp1252_stdout(monkeypatch)
+    assert memory_cli(["--data", str(store.data_dir), "compiled", "show",
+                       str(stored[0]["id"]), "--full"]) == 0
+    assert "\\u5929\\u7a7a" in _read(out)
+
+
+def test_compiled_show_runs_under_a_strict_cp1252_console(store, folder, tmp_path):
+    """L8, as a real process with PYTHONIOENCODING=cp1252:strict."""
+    import os
+    import subprocess
+    import sys
+    frames, _, _ = run(store, folder)
+    cid, _ = correct(store, folder, frames[0], 3, "Too dark in the shadows")
+    v = hk.compile_scope(store, FakeText(always(answer(rules=[a_rule(
+        [cid], "A grey 天空 lowers a photo.")]))), "project", memory.folder_key(folder))
+    from pathlib import Path
+    src = str(Path(hk.__file__).resolve().parents[2])
+    env = os.environ | {"PYTHONIOENCODING": "cp1252:strict", "PYTHONPATH": src}
+    done = subprocess.run([sys.executable, "-m", "photocull.memory", "--data",
+                           str(store.data_dir), "compiled", "show", str(v.version_id), "--full"],
+                          check=False, env=env, capture_output=True, timeout=60)
+    assert done.returncode == 0, done.stderr.decode("cp1252", "replace")
+    assert b"\\u5929\\u7a7a" in done.stdout

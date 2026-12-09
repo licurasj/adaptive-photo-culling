@@ -129,14 +129,20 @@ up to 15 minutes. Both backends sample alike for this call (temperature 1.0, top
 at temperature 0 gemma re-checked its rules in a loop); photo calls stay at temperature 0. Each
 compile is kept as a version; a valid one becomes active, and an earlier
 one can be made active again. A valid answer whose scope changed while the model answered (a
-newer compile or restore, or a correction switched off or added) is kept as superseded: never
-active, not restorable; compile again. Corrections are grouped per photo by its content, so a
-different photo saved later under the same name is another photo; a RAW and its JPEG stay one. Calls are logged in `memory-log/housekeeping-calls.jsonl`. Nothing
+newer compile or restore, also a restore back to the version it started from, or a correction
+switched off or added) is kept as superseded: never active, not restorable; compile again. Each
+new correction records the files of its photo at that moment, and corrections are grouped per
+photo by those files, so a different photo saved later under the same name is another photo and
+a RAW and its JPEG stay one; corrections made before this record are grouped only when their
+file contents are the same. Calls are logged in `memory-log/housekeeping-calls.jsonl`. Nothing
 runs on its own and the viewer does not use it; `--memory on` (the default) still sends the raw
 rules. In `--memory compiled`, a folder with no version of its own is rated with its preset's
 active version only (its own rules stay empty); the run log and each answer record the versions
 sent as a list of scope and id (`[{"scope": "preset", "id": 14}]`, the folder left out). The
-run stops only when neither the folder nor its preset has an active version.
+run stops only when neither the folder nor its preset has an active version (also when another
+program takes that away just before the run starts; the preset and versions are read together,
+once). A refused run may leave SQLite's `-shm` file beside a store whose last session ended
+without closing its write-ahead log; the store and its `-wal` file are unchanged.
 
 ```
 .venv\Scripts\python -m photocull.memory compile FOLDER --key-file FILE           # project scope (Gemini gemini-3.8-flash)

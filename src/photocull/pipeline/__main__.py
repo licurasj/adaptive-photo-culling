@@ -27,7 +27,12 @@ import sys
 from pathlib import Path
 
 from photocull.imaging.prepare import PREVIEW_SETTINGS
-from photocull.memory.housekeeping import compiled_context, has_compiled, no_compiled_message
+from photocull.memory.housekeeping import (
+    NoCompiledMemory,
+    compiled_context,
+    has_compiled,
+    no_compiled_message,
+)
 from photocull.memory.rules import context_for, folder_key
 from photocull.pipeline.assess import RateLimited, assess_frames
 from photocull.pipeline.backends import Gemini, Ollama
@@ -107,19 +112,31 @@ def main(argv=None) -> int:
     if args.preset and not args.preset_text and store.preset_text(args.preset) is None:
         store.close()
         parser.error(unknown_preset)
-    if args.preset:
-        if args.preset_text:
-            store.set_preset(args.preset, args.preset_text)
-        store.use_preset(key, args.preset)
     preset = "" if args.no_preset else None
     if args.memory == "compiled":
         # once per run, so the header and every photo name the same versions even if a
-        # version is compiled or restored while the run goes on
-        compiled = compiled_context(store, args.folder, preset=preset)
+        # version is compiled or restored while the run goes on. Taken in the transaction
+        # that saves --preset: if another process took the eligibility away after the check
+        # above, the run refuses the same way and the preset is not saved (review 3, L4).
+        try:
+            with store.transaction():
+                if args.preset:
+                    if args.preset_text:
+                        store.set_preset(args.preset, args.preset_text)
+                    store.use_preset(key, args.preset)
+                compiled = compiled_context(store, args.folder, preset=preset)
+        except NoCompiledMemory:
+            store.close()
+            parser.error(no_compiled_message(args.data or default_data_dir(), key))
 
         def memory():
             return compiled
     else:
+        if args.preset:
+            if args.preset_text:
+                store.set_preset(args.preset, args.preset_text)
+            store.use_preset(key, args.preset)
+
         def memory():
             return context_for(store, args.folder, on=args.memory == "on", preset=preset)
     settings = PREVIEW_SETTINGS | {"long_edge": args.long_edge}

@@ -192,6 +192,20 @@ CREATE TRIGGER IF NOT EXISTS compiled_memory_events_no_delete BEFORE DELETE
     ON compiled_memory_events
 BEGIN SELECT RAISE(ABORT, 'compiled memory events are append-only'); END;
 
+-- The photo a correction is about (T-19, final review 3, L3): the content hashes of all files
+-- of its frame when the correction was made (as the caller gives them; the viewer puts the
+-- preview source first; the corrected file's hash is always among them). Read only by
+-- housekeeping to group a photo's corrections; corrections made before it have no row. A new
+-- table, so plain memory and the corrections rows stay as they were; append-only.
+CREATE TABLE IF NOT EXISTS correction_frames (
+    correction_id INTEGER PRIMARY KEY,
+    hashes TEXT NOT NULL             -- JSON list of content hashes
+);
+CREATE TRIGGER IF NOT EXISTS correction_frames_no_update BEFORE UPDATE ON correction_frames
+BEGIN SELECT RAISE(ABORT, 'correction frames are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS correction_frames_no_delete BEFORE DELETE ON correction_frames
+BEGIN SELECT RAISE(ABORT, 'correction frames are append-only'); END;
+
 CREATE TABLE IF NOT EXISTS presets (
     name TEXT PRIMARY KEY,
     text TEXT NOT NULL,

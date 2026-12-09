@@ -9,9 +9,10 @@ App code then renders the validated rules into the text the assessing model gets
 preferences and penalties, and the labels; each rule's statement and applies_when are the
 model's own words, sent as written once validated. Notes and changes are never sent.
 
-- Input: the scope's corrections grouped per photo (folder and frame name, and the same
-  content or files of one frame: a RAW and its JPEG; a different photo saved later under the
-  same name is another photo; U11, K3; see _photos_of), photos and corrections
+- Input: the scope's corrections grouped per photo (folder and frame name, and the files of
+  the frame recorded with each correction when it was made sharing a content hash: a RAW and
+  its JPEG; a different photo saved later under the same name is another photo; older
+  corrections only on the same source hash; U11, K3; L3; see _photos_of), photos and corrections
   in time order, each with the model's answer, the rating before and after, every wording of
   the reason (from the append-only history; trimmed, a wording equal to the one before it
   listed once), the rule's state, where the photographer said
@@ -321,21 +322,21 @@ def labelled_versions(value: list) -> list[dict]:
 
 
 def _photos_of(store: Store, rows: list[dict]) -> dict[int, int]:
-    """Correction id -> the id of the first correction of the same photo (U11, K3). Two
-    corrections are of one photo when they have the same folder and frame name and either
-    the same content (source hash) or contents the store's files table holds as files of that
-    one frame (the same folder and name stem: a RAW and its JPEG, which the app pairs by name;
-    a RAW rated before its JPEG appeared keeps its story). A different photo saved later
-    under the same name has another hash, and the files table row of that name now holds the
-    new content, so the earlier photo's corrections are not joined with it."""
-    places: dict[str, set[tuple[str, str]]] = {}
+    """Correction id -> the id of the first correction of the same photo (U11, K3; final
+    review 3, L3, Lucas 2026-12-08). Two corrections are of one photo when they have the same
+    folder and frame name and the files recorded with them when they were made
+    (correction_frames: every file of the frame then, a RAW and its JPEG together) share a
+    content hash: a RAW rated before its JPEG appeared keeps its story, and a different photo
+    saved later under the same name, or a file row changed since, does not join or split
+    them. Corrections made before the files were recorded are joined only when their source
+    hash is the same."""
+    frames = {r["correction_id"]: set(json.loads(r["hashes"]))
+              for r in store.execute("SELECT correction_id, hashes FROM correction_frames")}
 
-    def place(digest: str) -> set[tuple[str, str]]:
-        if digest not in places:
-            places[digest] = {(r["folder"], Path(r["name"]).stem.casefold()) for r in
-                              store.execute("SELECT folder, name FROM files WHERE "
-                                            "content_hash=?", (digest,))}
-        return places[digest]
+    def same_photo(a: dict, b: dict) -> bool:
+        if a["id"] in frames and b["id"] in frames:
+            return bool(frames[a["id"]] & frames[b["id"]])
+        return a["source_hash"] == b["source_hash"]
 
     first: dict[int, int] = {r["id"]: r["id"] for r in rows}
 
@@ -350,8 +351,7 @@ def _photos_of(store: Store, rows: list[dict]) -> dict[int, int]:
     for group in by_name.values():
         for i, a in enumerate(group):
             for b in group[:i]:
-                if (a["source_hash"] == b["source_hash"]
-                        or place(a["source_hash"]) & place(b["source_hash"])):
+                if same_photo(a, b):
                     ra, rb = root(a["id"]), root(b["id"])
                     first[max(ra, rb)] = min(ra, rb)
     return {i: root(i) for i in first}
@@ -635,15 +635,16 @@ def compile_scope(store: Store, backend, scope: str, scope_key: str) -> CompileR
     only when a model call is needed (an empty rebuild needs none, so no Gemini key).
 
     A valid answer is made active only if, when it is stored, the scope's active version and
-    its input are still those the compile started from (U11, K2): a newer rebuild, a restore
-    or a change to the corrections while the model answered (a rule switched off, a new
+    its input are still those the compile started from and no version was activated meanwhile
+    (U11, K2; L2): a newer rebuild, a restore (also back to the starting version) or a change to the corrections while the model answered (a rule switched off, a new
     correction) means the answer is out of date. It is then kept in history with status
     'superseded', never active and not restorable, and the result and the log line say why.
     """
     with store.transaction():  # the starting point: one consistent read
         data = build_input(store, scope, scope_key)
         active = active_version(store, scope, scope_key)
-    started = (active["id"] if active else None, data.text)
+        last = _latest_event(store, scope, scope_key)
+    started = (active["id"] if active else None, data.text, last["id"] if last else None)
     if not data.correction_ids:
         if active is None:
             raise NothingToCompile(f"nothing to compile: no corrections to learn from in "
@@ -724,17 +725,28 @@ def compile_scope(store: Store, backend, scope: str, scope_key: str) -> CompileR
     return CompileResult(version_id, status, calls, error, output, rendered)
 
 
+def _latest_event(store: Store, scope: str, scope_key: str) -> dict | None:
+    """The scope's latest activation event (compiled or restored), or None."""
+    rows = store.execute("SELECT id, kind, version_id FROM compiled_memory_events WHERE "
+                         "scope=? AND scope_key=? ORDER BY id DESC LIMIT 1", (scope, scope_key))
+    return dict(rows[0]) if rows else None
+
+
 def _out_of_date(store: Store, scope: str, scope_key: str,
-                 started: tuple[int | None, str]) -> str | None:
+                 started: tuple[int | None, str, int | None]) -> str | None:
     """Inside the storing transaction: why a compile that started from started (the active
-    version's id, or None, and the input text) may no longer be made active, or None when
-    both are unchanged (U11, K2)."""
+    version's id, or None; the input text; the scope's latest activation event id, or None)
+    may no longer be made active, or None when all are unchanged (U11, K2). Every compile and
+    restore adds an event, so a restore back to the starting version also counts (final
+    review 3, L2)."""
     active = active_version(store, scope, scope_key)
     now_id = active["id"] if active else None
-    if now_id != started[0]:
+    last = _latest_event(store, scope, scope_key)
+    if now_id != started[0] or (last["id"] if last else None) != started[2]:
         was = f"#{started[0]}" if started[0] is not None else "none"
+        how = f", {last['kind']}" if last else ""
         return (f"superseded: the active version changed while the model answered (was "
-                f"{was}, now #{now_id}); kept, not made active")
+                f"{was}, now #{now_id}{how}); kept, not made active")
     if build_input(store, scope, scope_key).text != started[1]:
         return ("superseded: the scope's corrections changed while the model answered (the "
                 "answer does not cover them); kept, not made active; compile again")
@@ -742,7 +754,7 @@ def _out_of_date(store: Store, scope: str, scope_key: str,
 
 
 def _store_empty(store: Store, scope: str, scope_key: str, data: ScopeInput,
-                 started: tuple[int | None, str]) -> CompileResult:
+                 started: tuple[int | None, str, int | None]) -> CompileResult:
     """A rebuild with no correction left to learn from (all switched off, deleted, replaced or
     removed): an empty version, made by the app without a model call (backend and model
     recorded as "none"), becomes active, so the scope's earlier guidance is no longer sent.
@@ -831,19 +843,35 @@ def no_compiled_message(data_dir: Path, key: str) -> str:
             f"instead)")
 
 
-def _preset_in_use(store: Store, key: str, preset: str | None) -> str | None:
-    """The preset a call uses: preset as in rules.context_for (None: the folder's own; "":
-    none)."""
-    return preset if preset is not None else store.folder_preset(key)
+_SNAPSHOT = """
+WITH p(name) AS (SELECT CASE WHEN :given IS NULL
+                             THEN (SELECT preset FROM folder_presets WHERE folder=:key)
+                             ELSE :given END)
+SELECT p.name AS name,
+       (SELECT text FROM presets WHERE name=p.name) AS preset_text,
+       (SELECT version_id FROM compiled_memory_events WHERE scope='preset' AND scope_key=p.name
+        ORDER BY id DESC LIMIT 1) AS preset_version,
+       (SELECT version_id FROM compiled_memory_events WHERE scope='project' AND scope_key=:key
+        ORDER BY id DESC LIMIT 1) AS project_version
+FROM p"""
+
+
+def _snapshot(store: Store, key: str, preset: str | None) -> dict:
+    """The preset in use (preset as in rules.context_for), its text and the active version ids
+    of that preset and of the project, read in one statement, so they always belong together
+    even while another process changes the store (final review 3, L4). Versions themselves
+    never change once stored."""
+    row = dict(store.execute(_SNAPSHOT, {"given": preset, "key": key})[0])
+    if not row["name"]:
+        row["preset_version"] = None
+    return row
 
 
 def has_compiled(store: Store, folder, preset: str | None = None) -> bool:
     """Whether compiled mode has anything to send: an active version of the folder or of the
     preset in use (preset as in compiled_context)."""
-    key = folder_key(folder)
-    name = _preset_in_use(store, key, preset)
-    return (active_version(store, "project", key) is not None
-            or bool(name) and active_version(store, "preset", name) is not None)
+    snap = _snapshot(store, folder_key(folder), preset)
+    return snap["project_version"] is not None or snap["preset_version"] is not None
 
 
 def compiled_context(store: Store, folder, preset: str | None = None) -> MemoryContext:
@@ -852,19 +880,19 @@ def compiled_context(store: Store, folder, preset: str | None = None) -> MemoryC
     its own gets its preset's version only (Lucas, 2026-12-08, U7): nothing is copied into the
     folder's rules, and compiled_versions lists the preset's version only. Neither
     version: NoCompiledMemory (no fallback to raw rules). preset as in rules.context_for (None:
-    the folder's own preset; "": none)."""
+    the folder's own preset; "": none). The preset, its text and both versions come from one
+    read (L4), so the context never mixes two states of the store."""
     key = folder_key(folder)
-    if not has_compiled(store, folder, preset):
+    snap = _snapshot(store, key, preset)
+    if snap["project_version"] is None and snap["preset_version"] is None:
         raise NoCompiledMemory(no_compiled_message(store.data_dir, key))
-    name = _preset_in_use(store, key, preset)
-    text = store.preset_text(name) if name else None
+    name, text = snap["name"], snap["preset_text"] if snap["name"] else None
     chosen = []
-    if name:
-        preset_version = active_version(store, "preset", name)
-        if preset_version is not None:
-            chosen.append(preset_version)
-    chosen.append(active_version(store, "project", key)
-                  or {"id": None, "scope": "project", "scope_key": key, "rendered": ""})
+    if snap["preset_version"] is not None:
+        chosen.append(version(store, snap["preset_version"]))
+    chosen.append(version(store, snap["project_version"])
+                  if snap["project_version"] is not None
+                  else {"id": None, "scope": "project", "scope_key": key, "rendered": ""})
     compiled = [{"id": v["id"], "scope": v["scope"], "scope_key": v["scope_key"],
                  "text": v["rendered"] or ""} for v in chosen]
     return MemoryContext(on=False, preset_name=name if text else None, preset_text=text,

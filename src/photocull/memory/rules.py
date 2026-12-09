@@ -344,6 +344,10 @@ def record_correction(store: Store, *, source_hash: str, folder, file: str, user
         correction_id = store.execute(f"INSERT INTO corrections ({names}) VALUES "
                                       f"({', '.join('?' for _ in fields)}) RETURNING id",
                                       tuple(fields.values()))[0]["id"]
+        # which photo this is, as its files are now (final review 3, L3): read only by
+        # housekeeping; the correction row and its log line stay as in plain memory
+        store.execute("INSERT INTO correction_frames (correction_id, hashes) VALUES (?, ?)",
+                      (correction_id, json.dumps(list(dict.fromkeys([*hashes, source_hash])))))
         _log(store, [{"action": "correction", "correction_id": correction_id} | fields])
     return correction_id
 
@@ -382,12 +386,18 @@ def _state(store: Store, corr: dict) -> dict:
     corr["events"] = events(store, corr["id"])
     corr["one_off"], text, scope, deleted = 0, None, None, False
     applies, reopened = None, False
+    # The rule's own text and tick, as the events made them (final review 3, L1): a reason or
+    # a tick change sets both; an undo whose latest text differs from the rule's text gives the
+    # rule that text with its tick (the draft won); a draft alone changes neither.
+    rule_text, rule_applies = None, None
     for e in corr["events"]:
         if e["kind"] == "deleted":  # the rule is gone: no longer "not this time" either
             corr["one_off"], deleted = 0, True
+            rule_text = rule_applies = None
         elif e["kind"] == "reason":
             corr["one_off"], text, scope, deleted = 0, e["text"], e["scope"], False
-            applies = e["scope"]
+            applies = rule_applies = e["scope"]
+            rule_text = e["text"]
         elif e["kind"] == "one_off":
             corr["one_off"] = 1
             if deleted:  # "not this time" after a delete opens the change again (U10)
@@ -399,15 +409,20 @@ def _state(store: Store, corr: dict) -> dict:
             corr["one_off"] = 0
             if reopened and not text:  # undone with nothing typed: deleted as before
                 deleted = True
+            elif text and text != rule_text:
+                rule_text, rule_applies = text, applies
             reopened = False
         elif e["kind"] == "applies_to":  # a tick-only change of the saved reason (U9)
-            applies = e["scope"]
+            applies = rule_applies = e["scope"]
     rule = _rule_of(store, corr["id"])
     corr["rule_id"] = rule["id"] if rule else None
     corr["rule_state"] = rule["state"] if rule else None
     corr["rule_version"] = rule["version"] if rule else None
     if rule and not (corr["one_off"] and text != rule["text"]):
+        # The rule keeps its own text, so it keeps its own tick, as main keeps the rule's
+        # scope: a draft equal to the rule's text does not bring its tick along (L1).
         text, scope = rule["text"], rule["scope"]
+        applies = rule_applies if rule_text == rule["text"] else None
         if applies is None:  # no event names it (not written by this app)
             applies = "preset" if scope == "preset" else "both"
     applies = OLD_APPLIES_TO.get(applies, applies) if text else None
@@ -442,14 +457,16 @@ def mark_one_off(store: Store, correction_id: int, draft: str | None = None,
     applies_to_value). A draft is compared with the saved text exactly, as in T-8 (U11, K1):
     the saved reason with a space added is a draft, kept as typed, so plain memory sends what
     main sends. Without a new draft, a scope other than the saved tick (a tick that waited in
-    the bar) is kept as an 'applies_to' event and used if the one-off is undone (T-19 U10,
-    review Y2); None leaves the tick as saved."""
+    the bar beside the active saved reason) is kept as an 'applies_to' event and used if the
+    one-off is undone (T-19 U10, review Y2); None leaves the tick as saved. While the change is
+    already off (one-off on) no such tick is kept: the bar greys the ticks then, and undo gives
+    the rule main gives (final review 3, L1)."""
     logs: list[dict] = []
     with store.transaction():
         corr = _state(store, _record(store, correction_id))
         if draft is not None and (not draft.strip() or draft == corr["text"]):
             draft = None  # nothing typed, or only the saved reason shown in the field
-        if (draft is None and scope is not None and corr["text"]
+        if (draft is None and scope is not None and corr["state"] == "active"
                 and applies_to_value(scope) != corr["applies_to"]):
             event = _event(store, correction_id, "applies_to", None, applies_to_value(scope),
                            corr["rule_id"])
