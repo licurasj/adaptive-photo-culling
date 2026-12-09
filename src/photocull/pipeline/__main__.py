@@ -21,7 +21,9 @@ the preview sent to the model (default 1024); it is part of the cache key and th
 zoom. The first look must name one area, which is then sent closer through the detail pass, and
 the answer after it is the final score; about two calls and twice the time per photo. A rated
 line then shows "[first N, zoom STATUS]" after its call count, and the run ends with a zoom
-count line.
+count line. On Ollama (Gemma) the closer look may lower the score but not raise it: its answer
+is final only when its score is at least 20 points lower than the first look's; otherwise the
+first-look answer stays final and the line shows "[first N, zoom done, kept first]".
 Data folder: PHOTOCULL_DATA or the default (see photocull.store.db).
 """
 from __future__ import annotations
@@ -76,11 +78,14 @@ def _one_line(text) -> str:
 def result_line(stem: str, result) -> str:
     """One printed line per photo: the stars, a refusal (score kept) or the failure. The
     reason and the error are printed on one line (only here: what is stored is unchanged).
-    With the required zoom on, a rated line carries "[first N, zoom STATUS]" after "(N calls)";
-    the line's start keeps the same form, which the app window reads."""
+    With the required zoom on, a rated line carries "[first N, zoom STATUS]" after "(N calls)",
+    or "[first N, zoom done, kept first]" when the lower-only rule kept the first look; the
+    line's start keeps the same form, which the app window reads."""
     reason = _one_line(result["reason"])[:90] if result["status"] in ("ok", "refused") else ""
     zoom = result.get("zoom")
-    note = f"[first {zoom['first_score']}, zoom {zoom['status']}] " if zoom else ""
+    kept_first = (zoom and zoom["status"] == "done" and zoom["kept_answer"] != "zoom")
+    note = (f"[first {zoom['first_score']}, zoom {zoom['status']}"
+            f"{', kept first' if kept_first else ''}] " if zoom else "")
     if result["status"] == "refused":
         return (f"{stem}: refused: not a photograph (score {result['score']}, "
                 f"{result['calls']} calls) {reason}")
@@ -194,7 +199,9 @@ def main(argv=None) -> int:
         # no colon and not "run ...": the app window must not read it as a photo or the summary
         print(f"zoom done {summary.zoom_done}, no area named {summary.zoom_missing}, "
               f"detail call failed {summary.zoom_failed}, areas shrunk {summary.zoom_shrunk}, "
-              f"areas widened {summary.zoom_widened}")
+              f"areas widened {summary.zoom_widened}"
+              + (f", first looks kept {summary.zoom_kept_first}" if summary.zoom_lower_only
+                 else ""))
     return 0 if summary.failed == 0 else 1
 
 
