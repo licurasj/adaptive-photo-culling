@@ -157,6 +157,7 @@ price) of a run without it. The call log keeps the first-look score beside the f
 command line each rated line shows it after the call count, as in `(2 calls) [first 62, zoom
 done]`, and the run ends with a zoom count line. Answers with and without the zoom are kept apart,
 so switching it rates the photos again.
+With Gemma, a required zoom can lower a score but not raise it: the answer after the closer look counts only when it is at least 20 points lower than the first one.
 
 ### Corrections and rules
 When your rating differs from the model's stars, a field appears under the model's view: type why

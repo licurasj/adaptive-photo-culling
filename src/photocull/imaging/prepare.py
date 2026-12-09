@@ -94,12 +94,18 @@ def prepare_crop(frame: Frame, region: list[float], settings: dict = PREVIEW_SET
     image = _open_upright(frame)
     w, h = image.size
     left, top, right, bottom = region
-    box = (round(left * w), round(top * h), max(round(right * w), round(left * w) + 1),
-           max(round(bottom * h), round(top * h) + 1))
-    crop = image.crop(box)
+    (x0, x1), (y0, y1) = _pixel_span(left, right, w), _pixel_span(top, bottom, h)
+    crop = image.crop((x0, y0, x1, y1))
     edge = settings["long_edge"]
     crop.thumbnail((edge, edge), Image.Resampling.LANCZOS)
     out = io.BytesIO()
     crop.save(out, "JPEG", quality=settings["quality"])
     path, source = source_file(frame)
     return PreparedPreview(out.getvalue(), crop.width, crop.height, source, path)
+
+
+def _pixel_span(low: float, high: float, size: int) -> tuple[int, int]:
+    """Pixel bounds of a span given as fractions of size: at least one pixel wide and always
+    inside 0..size (moved inward at an edge), so a crop is never padding outside the frame."""
+    start = min(max(round(low * size), 0), size - 1)
+    return start, min(max(round(high * size), start + 1), size)
