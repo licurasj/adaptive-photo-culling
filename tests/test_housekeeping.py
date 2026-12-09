@@ -1719,6 +1719,7 @@ def test_refused_compiled_run_leaves_an_existing_store_unchanged(tmp_path, folde
     """K5 (final review Minor 2): on a store made by main (no compiled tables), a refused
     --memory compiled run changes no byte of the data folder: no schema step first."""
     import sqlite3
+    from urllib.parse import quote
     data = tmp_path / "main-data"
     _main_like_store(data, folder)
     before = _files(data)
@@ -1728,8 +1729,12 @@ def test_refused_compiled_run_leaves_an_existing_store_unchanged(tmp_path, folde
         pipeline_main.main([str(folder), "--data", str(data), "--memory", "compiled", *flags])
     assert exc.value.code == 2 and backend.sent == []
     assert _files(data) == before
-    with sqlite3.connect(f"file:{data / 'photocull.sqlite3'}?mode=ro", uri=True) as db:
+    posix = (data / "photocull.sqlite3").resolve().as_posix()  # the URI built as Store does
+    uri = ("file:" + ("//" if posix.startswith("//") else "/") + quote(posix, safe="/:")
+           + "?mode=ro")
+    with sqlite3.connect(uri, uri=True) as db:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master")}
+    assert "assessments" in tables  # the store itself was read, not a new empty file
     assert "compiled_memory" not in tables and "compiled_memory_events" not in tables
 
 

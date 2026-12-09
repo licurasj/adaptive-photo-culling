@@ -1407,7 +1407,10 @@ class MainWindow(QMainWindow):
             return
         # Frames rated before this arrived were looked up then (_look_up); keep those.
         self.answers = answers | self.answers
-        self.ok_answers = ok_answers | self.ok_answers
+        # A frame already looked up here (it has hashes) keeps that lookup, even when it found
+        # no successful answer: this job's older reading must not bring back stale stars.
+        self.ok_answers = ({stem: a for stem, a in ok_answers.items()
+                            if stem not in self.frame_hashes} | self.ok_answers)
         self.frame_hashes = hashes | self.frame_hashes
         self.source_hashes = {stem: order[0] for stem, order in self.frame_hashes.items()}
         self._saved_corrections = corrections
@@ -1833,14 +1836,17 @@ class MainWindow(QMainWindow):
             latest = self.store.latest_assessment(order)
             if latest is not None:
                 self.answers[stem] = dict(latest)
-                if latest["status"] == "refused":
-                    self.model.refused.add(stem)
-                else:
-                    self.model.refused.discard(stem)
+            if latest is not None and latest["status"] == "refused":
+                self.model.refused.add(stem)
+            else:
+                self.model.refused.discard(stem)
             ok = self.store.latest_ok_assessment(order)
             if ok is not None:
                 self.ok_answers[stem] = dict(ok)
                 self.model.suggestions[stem] = ok["stars"]
+            else:  # a newer refusal: the older stars are no longer a suggestion
+                self.ok_answers.pop(stem, None)
+                self.model.suggestions.pop(stem, None)
             index = self.model.index(row)
             self.model.dataChanged.emit(index, index)  # the current frame's line follows
 
