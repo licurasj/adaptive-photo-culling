@@ -829,7 +829,7 @@ def test_g_first_look_retry_keeps_zoom_text_and_second_request_is_still_ignored(
 
 def test_h_readme_describes_the_setting():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "--require-detail" in text
-    section = text[text.index("--require-detail"):][:1500]
+    assert "--require-detail auto|on|off" in text  # the section that describes the setting
+    section = text[text.index("--require-detail auto|on|off"):][:1500]
     for word in ("auto", "Gemini", "Ollama", "on", "off", "twice"):
         assert word in section
