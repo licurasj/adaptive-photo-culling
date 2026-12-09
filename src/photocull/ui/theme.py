@@ -55,6 +55,10 @@ ARROW_DOWN = (Path(__file__).with_name("arrow-down.svg")).as_posix()
 # check, no accent; disabled has a darker outline and a dim check.
 CHECK = (Path(__file__).with_name("check.svg")).as_posix()  # stroke = TEXT
 CHECK_DISABLED = (Path(__file__).with_name("check-disabled.svg")).as_posix()  # = STAR_EMPTY
+# Caution triangle before "Not a photograph" and the answer warnings (viewer) and next to the
+# name of a refused photo (grid); a line drawing in the text grays, no new colour.
+WARNING = (Path(__file__).with_name("warning.svg")).as_posix()  # stroke = TEXT
+WARNING_DIM = (Path(__file__).with_name("warning-dim.svg")).as_posix()  # stroke = TEXT_DIM
 
 STYLESHEET = f"""
 QMainWindow, QDialog, QMessageBox {{ background: {WINDOW}; }}
