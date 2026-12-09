@@ -244,11 +244,11 @@ def model_view_text(answer: dict | None, dim: bool = False) -> str:
         flags.append("from RAW preview")
     if answer.get("error"):
         flags.append(answer["error"])
+    flags += [caution(dim) + text for text in answer_warnings(answer)]
     head = f"{who}: {'★' * answer['stars']} · {answer['score']}/100"
     if flags:
         head += " · " + " · ".join(flags)
-    lines = [head, *(caution(dim) + text for text in answer_warnings(answer)), reason]
-    return "<br>".join(lines)
+    return f"{head}<br>{reason}"
 
 
 SORT_KEYS = ("name", "date", "rating")

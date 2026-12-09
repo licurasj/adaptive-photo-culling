@@ -39,20 +39,20 @@ def test_viewer_ok_photograph_has_no_caution():
     assert text == "Model (m): ★★★★ · 72/100<br>Sharp"
 
 
-def test_viewer_unsure_has_caution_line_in_sentence_case():
+def test_viewer_unsure_has_caution_on_the_star_line_in_sentence_case():
     text = _view(image_kind="unsure")
-    assert text == f"Model (m): ★★★★ · 72/100<br>{caution()}{SCREEN}<br>Sharp"
+    assert text == f"Model (m): ★★★★ · 72/100 · {caution()}{SCREEN}<br>Sharp"
 
 
-def test_viewer_instruction_text_has_caution_line_in_sentence_case():
+def test_viewer_instruction_text_has_caution_on_the_star_line_in_sentence_case():
     text = _view(instruction_text=1)
-    assert text == f"Model (m): ★★★★ · 72/100<br>{caution()}{INSTRUCTION}<br>Sharp"
+    assert text == f"Model (m): ★★★★ · 72/100 · {caution()}{INSTRUCTION}<br>Sharp"
 
 
-def test_viewer_both_warnings_each_have_a_caution_line():
+def test_viewer_both_warnings_each_have_a_caution_on_the_star_line():
     text = _view(image_kind="unsure", instruction_text=1)
-    assert text == (f"Model (m): ★★★★ · 72/100<br>{caution()}{SCREEN}"
-                    f"<br>{caution()}{INSTRUCTION}<br>Sharp")
+    assert text == (f"Model (m): ★★★★ · 72/100 · {caution()}{SCREEN}"
+                    f" · {caution()}{INSTRUCTION}<br>Sharp")
     assert text.count("<img") == 2
 
 
