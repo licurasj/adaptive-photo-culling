@@ -462,6 +462,9 @@ class Store:
         rows = self.execute("SELECT text FROM presets WHERE name=?", (name,))
         return rows[0]["text"] if rows else None
 
+    def preset_names(self) -> list[str]:
+        return [r["name"] for r in self.execute("SELECT name FROM presets ORDER BY name")]
+
     def use_preset(self, folder: str, name: str | None) -> None:
         if name is None:
             self.execute("DELETE FROM folder_presets WHERE folder=?", (folder,))

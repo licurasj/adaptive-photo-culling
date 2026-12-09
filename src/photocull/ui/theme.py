@@ -90,14 +90,14 @@ QComboBox {{
 QComboBox:hover {{ background: {CONTROL_HOVER}; }}
 QComboBox::drop-down {{ border: none; background: transparent; width: 22px; }}
 QComboBox::down-arrow {{ image: url({ARROW_DOWN}); width: 10px; height: 6px; }}
-QLineEdit {{
+QLineEdit, QPlainTextEdit {{
     background: {WELL}; color: {TEXT};
     border: 1px solid {BORDER}; border-radius: {RADIUS}px;
     padding: 4px 8px; min-height: 18px;
 }}
-QLineEdit:hover {{ border-color: {STAR_HOVER}; }}
-QLineEdit:focus {{ border-color: {ACCENT}; }}
-QLineEdit:disabled {{ color: {TEXT_DIM}; background: {WINDOW}; }}
+QLineEdit:hover, QPlainTextEdit:hover {{ border-color: {STAR_HOVER}; }}
+QLineEdit:focus, QPlainTextEdit:focus {{ border-color: {ACCENT}; }}
+QLineEdit:disabled, QPlainTextEdit:disabled {{ color: {TEXT_DIM}; background: {WINDOW}; }}
 QComboBoxPrivateContainer {{ background: transparent; border: none; margin: 0; padding: 0; }}
 QListView#comboPopup {{
     background: {CONTROL}; color: {TEXT};
@@ -138,6 +138,8 @@ QLabel#imageView {{
 }}
 QLabel#frameInfo {{ color: {TEXT}; padding: 2px 2px; }}
 
+QScrollArea {{ background: transparent; border: none; }}
+QWidget#memoryContent {{ background: transparent; }}
 QSplitter::handle {{ background: {WINDOW}; }}
 QSplitter::handle:horizontal {{ width: {SPACE}px; }}
 QSplitter::handle:hover {{ background: {CONTROL}; }}

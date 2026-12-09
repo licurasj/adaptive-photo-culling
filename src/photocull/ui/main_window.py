@@ -66,6 +66,7 @@ from photocull.pipeline.prompt import answer_warnings
 from photocull.store.db import Store
 from photocull.store.importer import file_hash
 from photocull.ui import theme
+from photocull.ui.run_panel import RunPanel
 
 THUMB_SIZE = 192
 VIEW_SIZE = 2048
@@ -1265,12 +1266,12 @@ class MainWindow(QMainWindow):
         splitter.setContentsMargins(theme.SPACE, theme.SPACE, theme.SPACE, theme.SPACE)
         self.setCentralWidget(splitter)
 
-        open_action = QAction("Open folder…", self)
-        open_action.setShortcut(QKeySequence.StandardKey.Open)
-        open_action.triggered.connect(self.choose_folder)
+        self.open_action = QAction("Open folder…", self)
+        self.open_action.setShortcut(QKeySequence.StandardKey.Open)
+        self.open_action.triggered.connect(self.choose_folder)
         toolbar = self.addToolBar("Main")
         toolbar.setMovable(False)
-        toolbar.addAction(open_action)
+        toolbar.addAction(self.open_action)
         toolbar.addSeparator()
         toolbar.addWidget(QLabel("Sort"))
         self.sort_key = PopupComboBox()
@@ -1306,6 +1307,7 @@ class MainWindow(QMainWindow):
         reload_action.setShortcut(QKeySequence("F5"))
         reload_action.triggered.connect(self.load_answers)
         self.addAction(reload_action)
+        self._add_run_panel()
 
     def choose_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Open folder")
@@ -1349,6 +1351,7 @@ class MainWindow(QMainWindow):
             self.grid.setCurrentIndex(self.model.index(0))
             self._opened_stem = frames[0].stem
             self.grid.setFocus()
+        self.run_panel.folder_opened()
 
     def load_answers(self):
         """Look up the model's answers for the open folder in the background (F5 reloads)."""
@@ -1393,7 +1396,9 @@ class MainWindow(QMainWindow):
     def _update_apply(self):
         """"Apply model stars" only once the folder's ratings and model answers are loaded:
         before that an unrated-looking photo may be one whose rating is still being read."""
-        self.apply_action.setEnabled(self.model.ratings_complete and self._answers_loaded)
+        running = getattr(self, "run_panel", None) is not None and self.run_panel.busy
+        self.apply_action.setEnabled(self.model.ratings_complete and self._answers_loaded
+                                     and not running)
 
     def _on_ratings_loaded(self):
         self._update_apply()
@@ -1763,3 +1768,45 @@ class MainWindow(QMainWindow):
             history = (memory.photo_history(self.store, hashes)
                        if hashes and self.store is not None else [])
         self.viewer.correction.show_for(state, history)
+
+    # ---- rating from the window (photocull.ui.run_panel) ----
+
+    def _add_run_panel(self):
+        """The second toolbar row: model, memory, preset, Memory… and Rate folder."""
+        self.run_panel = RunPanel(self)
+        self.addToolBarBreak()
+        self.addToolBar(self.run_panel.toolbar)
+
+    def refresh_answers(self, stems):
+        """Show the latest model answers of these frames while a run stores them, without
+        emptying the others first as load_answers (F5) does; selection and scroll stay."""
+        if self.store is None:
+            return
+        for stem in stems:
+            row = self.model.row_of(stem)
+            if row is None:
+                continue
+            order = self.frame_hashes.get(stem)
+            if order is None:
+                try:
+                    order = frame_hashes(self.store, self.model.frames[row])
+                except Exception:  # noqa: BLE001, S112 - an unreadable file just has no answer
+                    continue
+                self.frame_hashes[stem] = order
+                self.source_hashes[stem] = order[0]
+            latest = self.store.latest_assessment(order)
+            if latest is not None:
+                self.answers[stem] = dict(latest)
+            ok = self.store.latest_ok_assessment(order)
+            if ok is not None:
+                self.ok_answers[stem] = dict(ok)
+                self.model.suggestions[stem] = ok["stars"]
+            index = self.model.index(row)
+            self.model.dataChanged.emit(index, index)  # the current frame's line follows
+
+    def closeEvent(self, event):
+        """While a rating run or compile goes on, ask before closing; yes stops it."""
+        if not self.run_panel.confirm_close():
+            event.ignore()
+            return
+        super().closeEvent(event)
