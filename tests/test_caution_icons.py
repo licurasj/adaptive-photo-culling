@@ -142,3 +142,34 @@ def test_grid_refused_set_follows_answers_a_run_adds(window, tmp_path, app_data)
     store.close()
     window.refresh_answers(["DSC_001", "DSC_005"])
     assert window.model.refused == {"DSC_005"}
+
+
+def test_refusal_after_an_ok_answer_drops_the_old_stars(window, tmp_path, app_data):
+    """A refusal arriving during a run for a frame that had an older OK answer: the old stars
+    are no longer a suggestion (Apply must not write them) and the tile shows refused."""
+    assert window.model.suggestions["DSC_002"] == 4
+    store = Store(app_data)
+    _answer(store, tmp_path / "DSC_002.JPG", status="refused", score=5,
+            image_kind="not_photograph", instruction_text=0)
+    store.close()
+    window.refresh_answers(["DSC_002"])
+    assert "DSC_002" not in window.model.suggestions
+    assert "DSC_002" not in window.ok_answers
+    assert window.answers["DSC_002"]["status"] == "refused"
+    assert window.model.refused == {"DSC_001", "DSC_002"}
+    assert window.model.suggestion(window.model.row_of("DSC_002")) == 0
+
+
+def test_older_answers_job_does_not_bring_back_stale_stars(window, tmp_path, app_data):
+    """An answers job read before the refusal finishes after it: its older OK answer for an
+    already looked-up frame is not merged back."""
+    stale = dict(window.ok_answers["DSC_002"])
+    store = Store(app_data)
+    _answer(store, tmp_path / "DSC_002.JPG", status="refused", score=5,
+            image_kind="not_photograph", instruction_text=0)
+    store.close()
+    window.refresh_answers(["DSC_002"])
+    window._on_answers(window._answers_generation, {}, {"DSC_002": stale}, {}, {})
+    assert "DSC_002" not in window.ok_answers
+    assert "DSC_002" not in window.model.suggestions
+    assert "DSC_002" in window.model.refused

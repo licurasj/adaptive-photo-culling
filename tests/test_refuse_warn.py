@@ -320,3 +320,21 @@ def test_row8_read_only_open_of_an_old_store_still_works(tmp_path):
         assert s.latest_ok_assessment(["h1"])["stars"] == 4
     finally:
         s.close()
+
+
+def test_printed_line_keeps_a_multiline_reason_or_error_on_one_line():
+    """The window reads each printed line as one photo: a reason or error holding newlines
+    is printed on one line (whitespace runs become one space) before the 90-character cut;
+    the answer itself is not changed."""
+    reason = "Screenshot\nCaption:  Menu\r\n\tsecond part"
+    refused = {"status": "refused", "score": 4, "calls": 1, "reason": reason}
+    assert result_line("P0", refused) == ("P0: refused: not a photograph (score 4, 1 calls) "
+                                          "Screenshot Caption: Menu second part")
+    assert refused["reason"] == reason
+    ok = {"status": "ok", "score": 65, "stars": 4, "calls": 1, "image_kind": "unsure",
+          "instruction_text": 0, "reason": "Sharp\n" + "x" * 100}
+    line = result_line("P0", ok)
+    assert "\n" not in line
+    assert line == f"P0: 65 = 4 stars (1 calls) Sharp {'x' * 84} · {SCREEN}"
+    failed = {"status": "failed", "error": "invalid answer:\n  missing score"}
+    assert result_line("P0", failed) == "P0: FAILED invalid answer: missing score"

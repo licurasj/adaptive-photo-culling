@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 
 from photocull.memory import housekeeping as hk
 from photocull.memory.rules import active_rules, folder_key
+from photocull.pipeline.prompt import WARNINGS
 from photocull.ui import theme
 
 KEY_FILE_ENV = "PHOTOCULL_GEMINI_KEY_FILE"
@@ -83,13 +84,19 @@ PRESET_NOTES = ("Changing a preset's text changes it for every folder that uses 
                 "the preset text is part of what is sent.")
 
 _IMPORTED = re.compile(r"^imported (?P<n>\d+) frames \(")
-_PHOTO_OK = re.compile(r"^(?P<stem>.+?): (?P<score>\d+) = (?P<stars>[0-5]) stars \(\d+ calls\)")
-_PHOTO_FAILED = re.compile(r"^(?P<stem>.+?): FAILED\b")
+# The stem is the text before the first colon (file names hold none on Windows), so a reason
+# that looks like another photo's line cannot move the match.
+_PHOTO_OK = re.compile(r"^(?P<stem>[^:]+): (?P<score>\d+) = (?P<stars>[0-5]) stars \(\d+ calls\)")
+_PHOTO_FAILED = re.compile(r"^(?P<stem>[^:]+): FAILED\b")
+_PHOTO_REFUSED = re.compile(r"^(?P<stem>[^:]+): refused: not a photograph "
+                            r"\(score \d+, \d+ calls\)")
+WARNING_TEXTS = tuple(text for _field, _value, text in WARNINGS)  # as the command prints them
 # Any other "STEM: ..." line after the import line is one finished photo of a kind this
 # window does not know (a later result status); it is shown as printed, never as an error.
 _PHOTO_OTHER = re.compile(r"^(?P<stem>[^:]+): \S")
 _RATE_LIMIT_LINE = "stopped: "  # the command line's rate-limit line, not a photo
-_SUMMARY = re.compile(r"^run \S+: (?P<done>\d+) assessed(?: \([^)]*\))?, "
+_SUMMARY = re.compile(r"^run \S+: (?P<done>\d+) assessed"
+                      r"(?: \((?:(?P<refused>\d+) refused: not a photograph|[^)]*)\))?, "
                       r"(?P<cached>\d+) already done, "
                       r"(?P<failed>\d+) failed, (?P<kept>\d+) rated by you \(kept\)")
 _NEW_VERSION = re.compile(r"^version #(?P<id>\d+) active for ")
@@ -435,7 +442,7 @@ class MemoryView(QDialog):
         compiling = self.panel.kind == "compile"
         self.compile_button.setEnabled(not self.panel.busy and not self.panel.checking)
         self.target.setEnabled(not self.panel.busy)
-        self.close_button.setEnabled(not compiling)
+        self.close_button.setEnabled(not compiling and not self.panel.checking)
 
     def set_status(self, text: str) -> None:
         self.status.setText(text)
@@ -445,7 +452,7 @@ class MemoryView(QDialog):
         self.panel.start_compile(scope, name)
 
     def reject(self) -> None:  # Close, Esc and the window's close button
-        if self.panel.kind == "compile":
+        if self.panel.kind == "compile" or self.panel.checking:
             return
         super().reject()
 
@@ -683,17 +690,23 @@ class RunPanel(QObject):
             return
         backend, model, _memory = self._choice()
 
+        def report(text: str) -> None:
+            if self.memory_view is view:  # not to a dialog closed during the check
+                view.set_status(text)
+
         def launch():
+            if self.memory_view is not view:  # the dialog was closed during the check
+                return
             self._launch("compile", "photocull.memory",
                          compile_args(self.window.store.data_dir, scope, name, backend, model,
                                       gemini_key_file()),
                          backend,
                          "compile memory for "
                          + ("this folder" if scope == "project" else f"preset {name}"),
-                         COMPILE_MINUTES, view.set_status)
+                         COMPILE_MINUTES, report)
 
         if backend == "ollama":
-            self._check_gemma(model, view.set_status, launch)
+            self._check_gemma(model, report, launch)
         else:
             launch()
 
@@ -831,15 +844,19 @@ class RunPanel(QObject):
             if not self.stopping:
                 self._status(f"Rating 0 of {self.total}")
         elif m := _SUMMARY.match(line):
-            self.summary = {k: int(v) for k, v in m.groupdict().items()}
+            self.summary = {k: int(v or 0) for k, v in m.groupdict().items()}
         elif not self.imported or line.startswith(_RATE_LIMIT_LINE):
             return
         elif (m := _PHOTO_OK.match(line)) or (m := _PHOTO_FAILED.match(line)) \
-                or (m := _PHOTO_OTHER.match(line)):
+                or (m := _PHOTO_REFUSED.match(line)) or (m := _PHOTO_OTHER.match(line)):
             self.rated_lines += 1
             stem = m["stem"]
             if "stars" in m.groupdict():
                 shown = f"{stem}: {m['stars']} star{'' if m['stars'] == '1' else 's'}"
+                warnings = [w for w in line.split(" · ")[1:] if w in WARNING_TEXTS]
+                shown = " · ".join([shown, *warnings])
+            elif m.re is _PHOTO_REFUSED:
+                shown = f"{stem}: not a photograph"
             elif m.re is _PHOTO_FAILED:
                 shown = f"{stem}: failed"
             else:
@@ -908,7 +925,8 @@ class RunPanel(QObject):
             extra += f", {s['cached']} already done"
         if s["kept"]:
             extra += f", {s['kept']} rated by you (kept)"
-        text = f"Done: {s['done']} rated, {s['failed']} failed{extra}"
+        refused = f", {s['refused']} not a photograph" if s["refused"] else ""
+        text = f"Done: {s['done'] - s['refused']} rated{refused}, {s['failed']} failed{extra}"
         if s["failed"]:
             text += ". Rate folder tries the failed ones again."
         return text
