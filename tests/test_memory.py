@@ -814,21 +814,92 @@ def test_each_change_keeps_the_rating_it_replaced(store, folder):
     assert memory.correction(store, old)["previous_stars"] is None
 
 
-def test_import_gives_the_pipeline_the_app_rating(store, folder):
-    """F6 (C2-7): the app's own row wins over the file; the file is the fallback."""
+def test_import_gives_the_pipeline_the_folders_file_rating(store, folder):
+    """The rating run reads the user's rating as this folder's files say, the same reading the
+    window shows. Reversed on 2026-12-09 (it was F6, C2-7: the app's row won over the file):
+    the store keys a rating by content from any folder, so a copy in another folder was
+    skipped as "rated by you" while the window showed it unrated; the run must agree with the
+    window. The stored rows are left as they are."""
     frames, _, _ = run(store, folder)
     store.record_rating(frames[0].source_hash, 5, "app")  # the file still says 0
     store.record_rating(frames[1].source_hash, 0, "app")  # cleared in the app...
     write_jpeg_rating(frames[1].frame.jpeg, 3)  # ...then another program wrote 3
     write_jpeg_rating(frames[2].frame.jpeg, 2)  # rated elsewhere, never in the app
     frames = import_folder(store, folder).frames
-    assert [f.rating for f in frames] == [5, 0, 2]
+    assert [f.rating for f in frames] == [0, 3, 2]
     backend = FakeBackend(ok(score=10))
     summary = assess_frames(store, frames, backend,
                             memory=lambda: memory.context_for(store, folder, on=True))
-    assert summary.kept_rated == 2  # frames 0 and 2 are reviewed; frame 1 is not
+    assert summary.kept_rated == 2  # frames 1 and 2 carry a rating; frame 0 does not
     assert [x["file"] for x in lines(summary)
-            if x["kind"] == "skipped" and x["why"] == "kept_rated"] == ["shoot0", "shoot2"]
+            if x["kind"] == "skipped" and x["why"] == "kept_rated"] == ["shoot1", "shoot2"]
+    assert dict(store.rating(frames[0].source_hash)) | {"updated_at": None} == {
+        "source_hash": frames[0].source_hash, "rating": 5, "origin": "app", "updated_at": None}
+    assert store.rating(frames[1].source_hash)["rating"] == 0
+
+
+def rated_in_folder_a(store, tmp_path):
+    """Folder A rated by the model, then its first photo rated 1 in the app (file and store)
+    with a reason; folder B holds an unrated copy of that photo, made before the rating."""
+    a = make_folder(tmp_path, "a")
+    frames, _, _ = run(store, a)
+    b = tmp_path / "b"
+    b.mkdir()
+    (b / "a0.JPG").write_bytes((a / "a0.JPG").read_bytes())
+    write_jpeg_rating(frames[0].frame.jpeg, 1)
+    store.record_rating(frames[0].source_hash, 1, "app")
+    shown = store.latest_assessment([frames[0].source_hash])["id"]
+    correct(store, a, frames[0], 1, "Tilted horizon.", assessment_id=shown)
+    return a, b, frames[0].source_hash
+
+
+def a_state(store, source_hash):
+    return (dict(store.rating(source_hash)),
+            [dict(r) for r in store.execute("SELECT * FROM corrections ORDER BY id")],
+            [dict(r) for r in store.execute("SELECT * FROM correction_events ORDER BY id")])
+
+
+def test_copy_rated_in_this_folder_is_kept(store, tmp_path):
+    """Row 2: rated by the user in this folder (files and store): skipped as rated by you."""
+    a, _b, _source_hash = rated_in_folder_a(store, tmp_path)
+    frames = import_folder(store, a).frames
+    backend = FakeBackend(ok(score=10))
+    summary = assess_frames(store, frames, backend,
+                            memory=lambda: memory.context_for(store, a, on=True))
+    assert summary.kept_rated == 1
+    assert [x["file"] for x in lines(summary) if x["kind"] == "skipped"
+            and x["why"] == "kept_rated"] == ["a0"]
+
+
+def test_unrated_copy_of_a_photo_rated_elsewhere_gets_a_model_answer(store, tmp_path):
+    """Row 3: B's copy has unrated files, so it is not "rated by you": with a different
+    memory (B's own preset) it gets a new model answer; A's rating and correction stay."""
+    _a, b, source_hash = rated_in_folder_a(store, tmp_path)
+    before = a_state(store, source_hash)
+    store.set_preset("landscape", "Prefer wide views.")
+    store.use_preset(memory.folder_key(b), "landscape")
+    frames = import_folder(store, b).frames
+    assert [f.source_hash for f in frames] == [source_hash] and frames[0].rating == 0
+    backend = FakeBackend(ok(score=10))
+    summary = assess_frames(store, frames, backend,
+                            memory=lambda: memory.context_for(store, b, on=True))
+    assert (summary.kept_rated, summary.cached, summary.done) == (0, 0, 1)
+    assert len(backend.sent) == 1
+    assert a_state(store, source_hash) == before
+
+
+def test_unrated_copy_with_a_cached_answer_counts_as_already_done(store, tmp_path):
+    """Row 4: the same copy, with an answer stored under the same cache key (A's run, same
+    memory): already done, no model call."""
+    _a, b, source_hash = rated_in_folder_a(store, tmp_path)
+    before = a_state(store, source_hash)
+    frames = import_folder(store, b).frames
+    backend = FakeBackend(ok(score=10))
+    summary = assess_frames(store, frames, backend,
+                            memory=lambda: memory.context_for(store, b, on=True))
+    assert (summary.kept_rated, summary.cached, summary.done) == (0, 1, 0)
+    assert backend.sent == []
+    assert a_state(store, source_hash) == before
 
 
 @pytest.mark.parametrize("table, column, value", [("corrections", "user_stars", 5),

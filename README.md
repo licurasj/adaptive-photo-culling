@@ -186,6 +186,24 @@ python -m venv .venv
 .venv\Scripts\python -m photocull "D:\path\to\folder"
 ```
 
+### Rating from the window
+The second toolbar row runs the model without a terminal. Choose the model (Gemma, local through
+Ollama, or Gemini, paid), the memory (off, on, or compiled once a compiled version exists) and the
+folder's preset, then press "Rate folder"; it reads "Stop" while the run goes on, and the stars
+appear as each photo is rated. "Rate folder" starts the same command line as above
+(`python -m photocull.pipeline FOLDER --backend ... --model ... --memory ...`) as a separate
+process, so a run from the window sends exactly what the command line sends. A preset chosen or
+edited here is saved for the folder at once, as `python -m photocull.memory use` and `preset` do.
+"Memory…" shows the folder's preset, its rules, the preset's rules and the active compiled
+versions, and can compile the folder or its preset with the chosen model.
+
+Two optional environment variables, set before starting the app:
+- `PHOTOCULL_GEMINI_KEY_FILE`: the file holding the Gemini key. It is passed to the run; the
+  window never reads it or shows its path.
+- `PHOTOCULL_GEMMA_LOCK`: a claim file for a shared local GPU. When set, a Gemma run or compile
+  creates it (one line: who, what, estimate, start time), does not start while it already exists,
+  and deletes it at the end, adding the line with its end time to `gemma-log.txt` beside it.
+
 ## Test and lint
 ```
 .venv\Scripts\python -m pytest
