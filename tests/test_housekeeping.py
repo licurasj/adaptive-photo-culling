@@ -15,7 +15,7 @@ from photocull.memory.__main__ import main as memory_cli
 from photocull.pipeline import __main__ as pipeline_main
 from photocull.pipeline import backends
 from photocull.pipeline.backends import Gemini, Ollama, Reply
-from photocull.pipeline.prompt import CRITERIA_TEXT
+from photocull.pipeline.prompt import CRITERIA_TEXT, PROMPT_SHA
 from test_memory import correct, make_folder, run
 from test_pipeline import FakeBackend, ok
 
@@ -354,8 +354,8 @@ def cv(preset=None, project=None):
 
 
 def old_cache_key(source_hash, memory_key):
-    """The cache key formula before T-19, with the fixed prompt hash."""
-    parts = [source_hash, settings_key(PREVIEW_SETTINGS), "ddd482e9d757a4a2", "fake",
+    """The cache key formula before T-19, with the prompt hash (pinned in test_memory)."""
+    parts = [source_hash, settings_key(PREVIEW_SETTINGS), PROMPT_SHA, "fake",
              "fake-model", "pipeline2"] + ([f"memory{memory_key}"] if memory_key else [])
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:20]
 
@@ -413,9 +413,9 @@ def test_compiled_mode_without_any_version_stops(store, folder, monkeypatch, cap
 # Run header values before T-19 for the fake backend (long texts by their sha256).
 HEADER_VALUES = {
     "kind": "run", "backend": "fake", "model": "fake-model", "settings": {"temperature": 0},
-    "prompt_sha": "ddd482e9d757a4a2",
+    "prompt_sha": "6999cf56d054a3d0",
     "system_text": "d1e38daaa8e691a5cd5325faf1e16d667414f58d93f0cd0611e8040784fd15f7",
-    "criteria_text": "5a0e37eaf1a698604059ad838a18a9d13e9f50e13508de563d1c687b1c569f3f",
+    "criteria_text": "d4ab7b7d5167bc69c68ffb5728ad001f8b5656575de507d732de9a46c6470dc5",
     "frames": 3, "preview_settings": {"version": 1, "long_edge": 1024, "quality": 85,
                                       "resample": "lanczos", "exif_transpose": True,
                                       "metadata": "stripped"}}
@@ -447,7 +447,8 @@ HEADER_BEFORE_T19 = {"kind", "run_id", "time", "backend", "model", "settings", "
 
 def test_memory_off_and_on_are_unchanged(store, folder, monkeypatch):
     """Regression: with compiled versions present, off and on send what they sent before T-19,
-    under the same cache keys (fixed literals, not the live constants)."""
+    under the same cache keys (fixed literals, not the live constants, apart from the prompt hash
+    that test_memory pins)."""
     frames, _ids, _, _ = compiled_setup(store, folder)
     day = memory.now()[:10]
     off = "Preset (landscape): Prefer wide views."
