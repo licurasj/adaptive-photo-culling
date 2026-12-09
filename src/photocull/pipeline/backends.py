@@ -1,6 +1,9 @@
 """Model backends: local Ollama and Google Gemini, both over plain HTTPS/HTTP REST.
 
-Each backend builds the full request body, sends it and returns what came back. Keys are
+Each backend builds the full request body, sends it and returns what came back. Besides the
+photo calls, a text-only call (no image, own system text and answer schema) serves the memory
+housekeeping role (photocull.memory.housekeeping): text_turn, add_turn and build_text, sent
+with its own, longer timeout; the reply's stop reason is read there. Keys are
 read from a file named by the caller and kept only in memory; they are sent as a header,
 never in a request body, so the logged body never holds them.
 """
@@ -28,6 +31,9 @@ class Reply:
     answer: str | None  # the model's answer text (thinking left out)
     usage: dict = field(default_factory=dict)
     served_model: str | None = None
+    # why the model stopped, as the API says it (Ollama done_reason, e.g. "stop" or "length";
+    # Gemini finishReason, e.g. "STOP" or "MAX_TOKENS"); read by the housekeeping call only
+    stop: str | None = None
 
 
 def http_json(url: str, body: dict | None, headers: dict, timeout: float = 300):
@@ -76,12 +82,23 @@ class Ollama:
                 "options": self.settings,
                 "messages": [{"role": "system", "content": SYSTEM_TEXT}] + history}
 
-    def send(self, body: dict) -> Reply:
-        status, text, headers = http_json(self.url, body, {})
+    def text_turn(self, text: str) -> list[dict]:
+        return [{"role": "user", "content": text}]
+
+    def build_text(self, history, system: str, schemas: dict, options: dict | None = None) -> dict:
+        """A text-only request: own system text, schemas["json"] as the answer format;
+        options (such as the context length) are added to the backend's settings."""
+        return {"model": self.model, "stream": False, "format": schemas["json"],
+                "options": self.settings | (options or {}),
+                "messages": [{"role": "system", "content": system}] + history}
+
+    def send(self, body: dict, timeout: float = 300) -> Reply:
+        status, text, headers = http_json(self.url, body, {}, timeout)
         reply = Reply(body, status, text, headers, None, served_model=self.model)
         if status == 200:
             resp = json.loads(text)
             reply.answer = resp.get("message", {}).get("content")
+            reply.stop = resp.get("done_reason")
             reply.usage = {k: resp.get(k) for k in (
                 "prompt_eval_count", "eval_count", "total_duration", "load_duration",
                 "prompt_eval_duration", "eval_duration")}
@@ -116,15 +133,30 @@ class Gemini:
                 "contents": history,
                 "generationConfig": {**self.settings, "responseSchema": ANSWER_SCHEMA_GEMINI}}
 
-    def send(self, body: dict) -> Reply:
+    def text_turn(self, text: str) -> list[dict]:
+        return [{"role": "user", "parts": [{"text": text}]}]
+
+    def build_text(self, history, system: str, schemas: dict, options: dict | None = None) -> dict:
+        """A text-only request: own system text, schemas["gemini"] as the response schema.
+        options (Gemini generationConfig names, such as topP) are added to the settings."""
+        return {"systemInstruction": {"parts": [{"text": system}]},
+                "contents": history,
+                "generationConfig": {**self.settings, **(options or {}),
+                                     "responseSchema": schemas["gemini"]}}
+
+    def send(self, body: dict, timeout: float = 300) -> Reply:
         status, text, headers = http_json(
             f"{GEMINI_BASE}/models/{self.model}:generateContent", body,
-            {"x-goog-api-key": self._key})
+            {"x-goog-api-key": self._key}, timeout)
         reply = Reply(body, status, text, headers, None)
         if status == 200:
             resp = json.loads(text)
             reply.usage = resp.get("usageMetadata", {})
             reply.served_model = resp.get("modelVersion")
+            try:
+                reply.stop = resp["candidates"][0].get("finishReason")
+            except (KeyError, IndexError):
+                pass
             try:
                 reply.answer = "".join(p.get("text", "") for p in
                                        resp["candidates"][0]["content"]["parts"]

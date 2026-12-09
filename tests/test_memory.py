@@ -941,3 +941,285 @@ def test_every_memory_action_only_appends_to_the_history(store, folder):
             assert after[table][:len(rows)] == rows
         before = after
     assert len(before["corrections"]) == 2 and len(before["correction_events"]) == 8
+
+
+# ---- T-19 U8: where a reason applies (two ticks: this folder, the preset) ----
+
+def _preset_folder(store, folder):
+    store.set_preset("landscape", "Prefer wide views.")
+    store.use_preset(memory.folder_key(folder), "landscape")
+    frames, _, _ = run(store, folder)
+    return frames
+
+
+@pytest.mark.parametrize("applies_to, rule_scope", [
+    ("both", "project"), ("folder", "project"), ("preset", "preset")])
+def test_applies_to_is_stored_and_plain_memory_keeps_its_rule_scope(
+        store, folder, applies_to, rule_scope):
+    """Lucas 2026-12-08: the dropdown becomes two ticks. Plain memory (T-8) is unchanged: both
+    and folder only make a folder rule, as "This folder" did; preset only a preset rule."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky", scope=applies_to)
+    state = memory.correction(store, cid)
+    assert (state["scope"], state["applies_to"]) == (rule_scope, applies_to)
+    assert state["events"][-1]["scope"] == applies_to  # stored with the reason event
+    row = store.execute("SELECT scope, scope_key FROM rules WHERE id=?", (rule,))[0]
+    key = "landscape" if rule_scope == "preset" else memory.folder_key(folder)
+    assert (row["scope"], row["scope_key"]) == (rule_scope, key)
+    assert [r["id"] for r in memory.context_for(store, folder, on=True).rules] == [rule]
+
+
+def test_both_and_folder_only_send_what_this_folder_sent(store, tmp_path):
+    """--memory on: a reason saved as both or folder only gives the same user text and cache
+    key as one saved the T-8 way ("project")."""
+    texts = {}
+    for applies_to in ("project", "both", "folder"):
+        data = tmp_path / applies_to
+        s = Store(data / "appdata")
+        f = make_folder(data, "shoot")
+        frames = _preset_folder(s, f)
+        correct(s, f, frames[0], 1, "wires in the sky", scope=applies_to)
+        ctx = memory.context_for(s, f, on=True)
+        texts[applies_to] = (ctx.text, ctx.key, ctx.info()["rules_read"][0]["scope"])
+        s.close()
+    assert texts["both"] == texts["folder"] == texts["project"]
+
+
+def test_old_scope_values_read_as_both_and_preset_only(store, folder):
+    """Rows saved before U8: 'project' (the dropdown's default) reads as both, 'preset' as
+    preset only."""
+    frames = _preset_folder(store, folder)
+    ids = {}
+    for scope, item in (("project", frames[0]), ("preset", frames[1])):
+        cid, _ = correct(store, folder, item, 1)
+        with store.transaction():  # what add_reason stored before U8
+            rule = memory._set_rule(store, memory.correction(store, cid), "a reason", scope, [])
+            memory._event(store, cid, "reason", "a reason", scope, rule)
+        ids[scope] = cid
+    old_project, old_preset = ids["project"], ids["preset"]
+    assert memory.correction(store, old_project)["scope"] == "project"
+    assert memory.correction(store, old_preset)["scope"] == "preset"
+    assert memory.correction(store, old_project)["applies_to"] == "both"
+    assert memory.correction(store, old_preset)["applies_to"] == "preset"
+    assert memory.correction(store, old_preset)["events"][-1]["scope"] == "preset"
+
+
+def test_applies_to_survives_not_this_time_and_back(store, folder):
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky", scope="folder")
+    memory.mark_one_off(store, cid, draft="wires everywhere", scope="folder")
+    assert memory.correction(store, cid)["applies_to"] == "folder"
+    assert memory.clear_one_off(store, cid) == rule
+    state = memory.correction(store, cid)
+    assert (state["text"], state["scope"], state["applies_to"]) == (
+        "wires everywhere", "project", "folder")
+
+
+def test_unknown_applies_to_is_refused(store, folder):
+    frames = _preset_folder(store, folder)
+    with pytest.raises(ValueError):
+        correct(store, folder, frames[0], 1, "x", scope="everywhere")
+
+
+# ---- T-19 U9: a tick-only change edits where the saved reason applies (review X3) ----
+
+def test_a_tick_only_change_adds_no_wording_and_versions_as_the_dropdown(store, folder):
+    """Lucas 2026-12-08 ("don't send repeat but edit the one in already"): saving the same
+    reason with another tick writes an 'applies_to' event (no text), not a second reason. The
+    history stays append-only. Plain memory versions as the old dropdown: only a change of
+    rule scope (to or from preset only) makes the rule one version higher."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    steps = [("folder", "project", 1), ("preset", "preset", 2), ("both", "project", 3)]
+    for applies_to, rule_scope, version in steps:
+        assert memory.add_reason(store, cid, "wires in the sky", scope=applies_to) == rule
+        state = memory.correction(store, cid)
+        assert (state["applies_to"], state["scope"], state["rule_version"]) == (
+            applies_to, rule_scope, version)
+        assert state["text"] == state["reason"] == "wires in the sky"
+    kinds = [(e["kind"], e["text"], e["scope"]) for e in memory.correction(store, cid)["events"]]
+    assert kinds == [("reason", "wires in the sky", "both"), ("applies_to", None, "folder"),
+                     ("applies_to", None, "preset"), ("applies_to", None, "both")]
+    assert [r["id"] for r in memory.context_for(store, folder, on=True).rules] == [rule]
+
+
+def test_set_applies_to_needs_a_saved_active_reason(store, folder):
+    """set_applies_to changes nothing without a saved reason, while "not this time" is on, or
+    when the tick is already the saved one."""
+    frames = _preset_folder(store, folder)
+    bare, _ = correct(store, folder, frames[0], 1)
+    assert memory.set_applies_to(store, bare, "folder") is None
+    assert memory.correction(store, bare)["events"] == []
+    cid, rule = correct(store, folder, frames[1], 1, "wires in the sky")
+    assert memory.set_applies_to(store, cid, "both") == rule  # already so: nothing written
+    assert len(memory.correction(store, cid)["events"]) == 1
+    memory.mark_one_off(store, cid)
+    assert memory.set_applies_to(store, cid, "folder") is None
+    assert memory.correction(store, cid)["applies_to"] == "both"
+    assert memory.clear_one_off(store, cid) == rule
+    assert memory.set_applies_to(store, cid, "folder") == rule
+    assert memory.correction(store, cid)["applies_to"] == "folder"
+    with pytest.raises(ValueError):
+        memory.set_applies_to(store, cid, "everywhere")
+
+
+def test_a_tick_change_survives_not_this_time_and_back(store, folder):
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    memory.set_applies_to(store, cid, "preset")
+    memory.mark_one_off(store, cid)
+    assert memory.clear_one_off(store, cid) == rule
+    state = memory.correction(store, cid)
+    assert (state["applies_to"], state["scope"], state["text"]) == (
+        "preset", "preset", "wires in the sky")
+
+
+def test_a_new_wording_after_a_tick_change_keeps_its_own_tick(store, folder):
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    memory.set_applies_to(store, cid, "folder")
+    assert memory.add_reason(store, cid, "wires everywhere", scope="both") == rule
+    state = memory.correction(store, cid)
+    assert (state["text"], state["applies_to"]) == ("wires everywhere", "both")
+    assert state["events"][-1]["kind"] == "reason"
+
+
+def test_cli_prints_where_a_reason_applies_in_words(store, folder, capsys):
+    """Review X4: `corrections` names the tick in words for new rows and rows from before
+    U8 (applies_to_value), not the raw stored value."""
+    frames = _preset_folder(store, folder)
+    a, _ = correct(store, folder, frames[0], 1, "wires in the sky")
+    memory.set_applies_to(store, a, "folder")
+    correct(store, folder, frames[1], 1, "mist", scope="preset")
+    old, _ = correct(store, folder, frames[2], 1)
+    with store.transaction():  # what add_reason stored before U8
+        rule = memory._set_rule(store, memory.correction(store, old), "old one", "project", [])
+        memory._event(store, old, "reason", "old one", "project", rule)
+    assert memory_cli(["--data", str(store.data_dir), "corrections"]) == 0
+    out = capsys.readouterr().out
+    assert "'wires in the sky' -> rule #" in out and "(folder + preset)" in out
+    assert "applies to: this folder only" in out
+    assert "(the preset only)" in out
+    assert "'old one' -> rule #" in out
+    assert "(both)" not in out and "(project)" not in out and "(folder)" not in out
+    assert "(preset)" not in out
+
+
+# ---- T-19 U10: the library rows of the tick control's state table (u10/README.md) ----
+
+def _hk_wordings(store, folder):
+    """Housekeeping's reading of the folder's first correction: (wordings, reason_now)."""
+    from photocull.memory import housekeeping as hk
+    corr = hk.build_input(store, "project", memory.folder_key(folder)).photos[0][
+        "corrections"][0]
+    return [w["text"] for w in corr["reason_wordings"]], corr["reason_now"]
+
+
+def test_the_saved_reason_with_spaces_and_another_tick_is_kept_as_typed(store, folder):
+    """Row 27 (U11, K1): plain memory keeps T-8's bytes: the text as typed is a reason event and
+    the rule's text (main: add_reason with the dropdown's scope does the same). Only
+    housekeeping reads the two wordings as one."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    assert memory.add_reason(store, cid, " wires in the sky  ", scope="folder") == rule
+    state = memory.correction(store, cid)
+    assert (state["text"], state["applies_to"], state["scope"], state["rule_version"]) == (
+        " wires in the sky  ", "folder", "project", 2)
+    assert [(e["kind"], e["text"]) for e in state["events"]] == [
+        ("reason", "wires in the sky"), ("reason", " wires in the sky  ")]
+    assert _hk_wordings(store, folder) == (["wires in the sky"], "wires in the sky")
+
+
+def test_exactly_the_saved_reason_with_another_tick_is_a_tick_only_change(store, folder):
+    """Row 27, exact text (U9 X3 kept): an 'applies_to' event, no second wording."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    assert memory.add_reason(store, cid, "wires in the sky", scope="folder") == rule
+    assert [(e["kind"], e["text"]) for e in memory.events(store, cid)] == [
+        ("reason", "wires in the sky"), ("applies_to", None)]
+
+
+def test_the_saved_reason_again_with_the_same_tick_keeps_t8_behaviour(store, folder):
+    """Row 28 (guard): a library re-save with the same tick still appends the reason as typed."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    assert memory.add_reason(store, cid, "wires in the sky", scope="both") == rule
+    assert [e["kind"] for e in memory.correction(store, cid)["events"]] == ["reason", "reason"]
+
+
+def test_a_draft_equal_to_the_saved_text_after_trimming_is_kept_as_typed(store, folder):
+    """Row 29 (U11, K1; I-35): main keeps 'wires in the sky ' as the draft and makes it the
+    rule's text when the one-off is undone; so does T-19. Housekeeping reads one wording."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    memory.mark_one_off(store, cid, draft="wires in the sky ", scope="both")
+    assert memory.correction(store, cid)["events"][-1]["text"] == "wires in the sky "
+    assert memory.clear_one_off(store, cid) == rule
+    state = memory.correction(store, cid)
+    assert (state["text"], state["rule_version"]) == ("wires in the sky ", 2)
+    assert _hk_wordings(store, folder) == (["wires in the sky"], "wires in the sky")
+
+
+def test_a_draft_exactly_the_saved_text_is_not_kept(store, folder):
+    """Row 29, exact text (T-8 as on main): no draft, the rule as it was."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    memory.mark_one_off(store, cid, draft="wires in the sky", scope="both")
+    assert memory.correction(store, cid)["events"][-1]["text"] is None
+    assert memory.clear_one_off(store, cid) == rule
+    assert memory.correction(store, cid)["rule_version"] == 1
+
+
+def test_housekeeping_reads_wordings_equal_after_trimming_as_one(store, folder):
+    """U11 (K1): consecutive wordings equal after trimming are one wording for housekeeping,
+    shown trimmed; a real rewording back and forth stays."""
+    frames = _preset_folder(store, folder)
+    cid, _ = correct(store, folder, frames[0], 1, "wires in the sky")
+    memory.add_reason(store, cid, "wires in the sky ")
+    memory.add_reason(store, cid, "wires in the sky")
+    memory.add_reason(store, cid, "poles in the sky")
+    memory.add_reason(store, cid, " wires in the sky")
+    assert _hk_wordings(store, folder) == (
+        ["wires in the sky", "poles in the sky", "wires in the sky"], "wires in the sky")
+
+
+def test_not_this_time_keeps_a_waiting_tick_of_the_saved_reason(store, folder):
+    """Row 30 (review Y2): no new draft but another tick: the tick is kept (an 'applies_to'
+    event before the one-off) and used when the one-off is undone; one wording."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    memory.mark_one_off(store, cid, draft="wires in the sky", scope="preset")
+    assert [(e["kind"], e["text"], e["scope"]) for e in memory.events(store, cid)] == [
+        ("reason", "wires in the sky", "both"), ("applies_to", None, "preset"),
+        ("one_off", None, None)]
+    assert memory.correction(store, cid)["applies_to"] == "preset"
+    assert memory.clear_one_off(store, cid) == rule
+    state = memory.correction(store, cid)
+    assert (state["text"], state["applies_to"], state["scope"]) == (
+        "wires in the sky", "preset", "preset")
+    memory.mark_one_off(store, cid, scope=None)  # a history-line switch: no tick given
+    assert memory.events(store, cid)[-1]["kind"] == "one_off"
+    assert memory.correction(store, cid)["applies_to"] == "preset"
+
+
+def test_not_this_time_after_a_delete_opens_the_change_again(store, folder):
+    """Rows 32, 33 (U10 review F1, F2): a one-off after the rule was deleted is "not this
+    time" for the change again; its draft becomes a new rule when it is undone."""
+    frames = _preset_folder(store, folder)
+    cid, rule = correct(store, folder, frames[0], 1, "wires in the sky")
+    memory.mark_one_off(store, cid)
+    assert memory.delete_rule(store, cid)
+    memory.mark_one_off(store, cid)
+    state = memory.correction(store, cid)
+    assert (state["state"], state["one_off"], state["text"]) == ("off", 1, None)
+    assert memory.clear_one_off(store, cid) is None
+    assert memory.correction(store, cid)["state"] == "deleted"  # nothing typed (review G1)
+    from photocull.memory import housekeeping
+    built = housekeeping.build_input(store, "project", memory.folder_key(folder))
+    assert (built.correction_ids, built.excluded_ids) == ([], [cid])
+    memory.mark_one_off(store, cid, draft="mist instead", scope="folder")
+    new = memory.clear_one_off(store, cid)
+    assert new is not None and new != rule
+    state = memory.correction(store, cid)
+    assert (state["state"], state["text"], state["applies_to"]) == (
+        "active", "mist instead", "folder")

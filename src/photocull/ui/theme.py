@@ -51,6 +51,10 @@ SPACE = 8
 
 # A plain arrow in the sort box, without the native button frame around it.
 ARROW_DOWN = (Path(__file__).with_name("arrow-down.svg")).as_posix()
+# Tick boxes (T-19 U9, review X5): a visible outline on the control colour and a light-gray
+# check, no accent; disabled has a darker outline and a dim check.
+CHECK = (Path(__file__).with_name("check.svg")).as_posix()  # stroke = TEXT
+CHECK_DISABLED = (Path(__file__).with_name("check-disabled.svg")).as_posix()  # = STAR_EMPTY
 
 STYLESHEET = f"""
 QMainWindow, QDialog, QMessageBox {{ background: {WINDOW}; }}
@@ -105,6 +109,16 @@ QListView#comboPopup::item {{
 }}
 QListView#comboPopup::item:hover {{ background: {CONTROL_HOVER}; }}
 QListView#comboPopup::item:selected {{ background: {ACCENT}; color: {TEXT_ON_ACCENT}; }}
+QCheckBox {{ spacing: 6px; }}
+QCheckBox:disabled {{ color: {STAR_EMPTY}; }}
+QCheckBox::indicator {{
+    width: 12px; height: 12px; border-radius: 3px;
+    background: {CONTROL}; border: 1px solid {TEXT_DIM};
+}}
+QCheckBox::indicator:hover {{ border-color: {STAR_HOVER}; background: {CONTROL_HOVER}; }}
+QCheckBox::indicator:checked {{ image: url({CHECK}); }}
+QCheckBox::indicator:disabled {{ background: {WINDOW}; border-color: {BORDER}; }}
+QCheckBox::indicator:checked:disabled {{ image: url({CHECK_DISABLED}); }}
 QWidget#correctionHistory QLabel {{ color: {TEXT_DIM}; }}
 QLabel#historyDim {{ color: {TEXT_DIM}; }}
 

@@ -433,11 +433,13 @@ def test_correction_reason_becomes_rule_and_one_off_keeps_nothing(app, tmp_path,
     assert bar.saved.text() == "Saved as a rule"
     assert "rule 1" not in bar.saved.text().lower() and "1 → " not in NL.join(bar.history_lines())
     assert "4 → 1  Wires 2 cross the sky · active" in NL.join(bar.history_lines())
-    QTest.keyClick(bar.reason, Qt.Key.Key_Space)
+    QTest.keyClick(bar.reason, Qt.Key.Key_Space)  # T-8 as on main (U11, K1): a change
     QTest.keyClick(bar.reason, Qt.Key.Key_Return)  # Enter again with changed text: same rule
     assert bar.saved.text() == "Rule updated"
     assert "Rule updated" in window.statusBar().currentMessage()
     assert window.store.execute("SELECT COUNT(*) AS n FROM rules")[0]["n"] == 1
+    assert [r["text"] for r in memory.context_for(window.store, tmp_path, on=True).rules] == [
+        "Wires 2 cross the sky "]  # stored as typed, as on main
 
     window.viewer.auto_advance.setChecked(True)
     window.grid.setCurrentIndex(window.model.index(1))
@@ -501,10 +503,11 @@ def test_reopened_folder_shows_the_saved_reason_and_its_scope(app, tmp_path, app
     window = opened(tmp_path)
     bar = window.viewer.correction
     QTest.keyClick(window, Qt.Key.Key_1)
-    bar.scope.setCurrentIndex(bar.scope.findData("preset"))
+    bar.applies.summary.click()  # T-19 U8: two ticks instead of the dropdown
+    bar.applies.folder.click()  # preset only
     bar.reason.setText("Wires cross the sky")
     QTest.keyClick(bar.reason, Qt.Key.Key_Return)
-    assert bar.scope.currentData() == "preset"  # still the scope it was saved in
+    assert bar.applies.value() == "preset"  # still where it was saved
     first = window.corrections["DSC_001"]
     window.grid.setFocus()
     QTest.keyClick(window, Qt.Key.Key_1)  # the same rating again: the same correction
@@ -517,8 +520,529 @@ def test_reopened_folder_shows_the_saved_reason_and_its_scope(app, tmp_path, app
     wait_until(lambda: not window.viewer.correction.isHidden())
     bar = window.viewer.correction
     assert window.corrections == {"DSC_001": first}
-    assert bar.reason.text() == "Wires cross the sky" and bar.scope.currentData() == "preset"
+    assert bar.reason.text() == "Wires cross the sky" and bar.applies.value() == "preset"
     assert bar.saved.text() == "Saved as a rule"
+    closed(window)
+
+
+def test_applies_to_is_collapsed_with_both_ticked(app, tmp_path, app_data):
+    """T-19 U8 (Lucas 2026-12-08): under the reason box, one collapsed line says where the
+    reason applies; it opens to two ticks, "This folder" and "Preset: NAME", both ticked."""
+    from photocull.memory import rules as memory
+    seed(tmp_path, app_data, preset="trip")
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    applies = bar.applies
+    assert applies.isVisible() and applies.value() == "both"
+    assert applies.summary.isVisible() and applies.summary.text() == "Applies to: folder + preset"
+    assert not applies.folder.isVisible() and not applies.preset.isVisible()  # collapsed
+    applies.summary.click()
+    assert applies.folder.isVisible() and applies.preset.isVisible()
+    assert applies.folder.text() == "This folder" and applies.preset.text() == "Preset: trip"
+    assert applies.folder.isChecked() and applies.preset.isChecked()
+    applies.preset.click()
+    assert applies.value() == "folder"
+    assert applies.summary.text() == "Applies to: this folder only"
+    applies.folder.click()  # the last tick cannot be taken off
+    assert applies.folder.isChecked() and applies.value() == "folder"
+    bar.reason.setText("Only this shoot has wires")
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    cid = window.corrections["DSC_001"]
+    state = memory.correction(window.store, cid)
+    assert (state["applies_to"], state["scope"]) == ("folder", "project")
+    applies.summary.click()  # closes again
+    assert not applies.folder.isVisible()
+    window.grid.setCurrentIndex(window.model.index(1))
+    window.grid.setFocus()
+    QTest.keyClick(window, Qt.Key.Key_2)  # another photo: collapsed, both ticked
+    assert "DSC_002" in window.corrections
+    assert bar.applies.value() == "both" and not applies.folder.isVisible()
+    closed(window)
+
+
+def _reasons(store, cid):
+    from photocull.memory import rules as memory
+    return [e for e in memory.events(store, cid) if e["kind"] == "reason"]
+
+
+def _away_and_back(window):
+    """Another photo, then the first again (U10, review G2: keys sent to the window did not
+    move the grid); the bar shows another change, or none, in between."""
+    bar = window.viewer.correction
+    shown = bar._current
+    window.grid.setCurrentIndex(window.model.index(1))
+    assert window.grid.currentIndex().row() == 1 and bar._current != shown
+    window.grid.setCurrentIndex(window.model.index(0))
+    assert window.grid.currentIndex().row() == 0 and bar._current == shown
+
+
+def test_a_tick_change_for_the_saved_reason_is_saved_at_once(app, tmp_path, app_data):
+    """T-19 U9 (review X1, X3): with the saved reason unchanged in the box, a tick click is
+    saved at once, without a second wording, and is still there after switching photo and
+    back. Enter again on it writes nothing new."""
+    from photocull.memory import rules as memory
+    seed(tmp_path, app_data, preset="trip")
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    bar.reason.setText("Wires cross the sky")
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    cid = window.corrections["DSC_001"]
+    bar.applies.summary.click()
+    bar.applies.preset.click()  # folder only
+    state = memory.correction(window.store, cid)
+    assert (state["applies_to"], state["scope"]) == ("folder", "project")
+    assert memory.events(window.store, cid)[-1]["kind"] == "applies_to"
+    assert len(_reasons(window.store, cid)) == 1
+    assert bar.saved.text() == "Saved as a rule" and not bar.unsaved()
+    assert bar.applies.folder.isVisible()  # stays open after the save
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)  # Enter on the same text and tick
+    assert len(memory.events(window.store, cid)) == 2
+    _away_and_back(window)  # back to the corrected photo
+    assert window.corrections["DSC_001"] == cid
+    assert bar.reason.text() == "Wires cross the sky" and bar.applies.value() == "folder"
+    closed(window)
+
+
+def test_a_tick_change_beside_unsaved_text_waits_for_enter(app, tmp_path, app_data):
+    """U9 (review X1, Proposed): with edited text in the box the tick is not saved alone; the
+    bar says "Not saved: Enter saves", a refresh keeps it, and Enter saves both."""
+    from photocull.memory import rules as memory
+    seed(tmp_path, app_data, preset="trip")
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    bar.reason.setText("Wires cross the sky")
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    cid = window.corrections["DSC_001"]
+    bar.reason.setText("Wires cross every sky")  # edited, not saved
+    bar.applies.summary.click()
+    bar.applies.preset.click()  # folder only
+    assert memory.correction(window.store, cid)["applies_to"] == "both"  # not saved yet
+    assert bar.unsaved() and bar.saved.text() == "Not saved: Enter saves"
+    window._update_info()  # the frequent refresh
+    assert bar.applies.value() == "folder" and bar.reason.text() == "Wires cross every sky"
+    assert bar.saved.text() == "Not saved: Enter saves"
+    bar.applies.preset.click()  # back to the saved tick: nothing waits
+    assert not bar.unsaved() and bar.saved.text() == "Saved as a rule"
+    bar.applies.preset.click()
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    state = memory.correction(window.store, cid)
+    assert (state["text"], state["applies_to"]) == ("Wires cross every sky", "folder")
+    assert len(_reasons(window.store, cid)) == 2
+    assert not bar.unsaved() and bar.saved.text() == "Rule updated"
+    closed(window)
+
+
+def test_a_tick_before_any_reason_goes_with_the_first_one(app, tmp_path, app_data):
+    from photocull.memory import rules as memory
+    seed(tmp_path, app_data, preset="trip")
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    bar.applies.summary.click()
+    bar.applies.folder.click()  # preset only, nothing typed yet
+    assert not bar.unsaved()  # nothing to save without text
+    cid = window.corrections["DSC_001"]
+    assert memory.events(window.store, cid) == []
+    bar.reason.setText("Mist is lovely")
+    assert bar.saved.text() == "Not saved: Enter saves"
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    assert memory.correction(window.store, cid)["applies_to"] == "preset"
+    closed(window)
+
+
+def test_ticks_are_greyed_while_not_this_time_is_on(app, tmp_path, app_data):
+    """U9 (review X2): the ticks cannot be changed during "Not this time"; back on, they can."""
+    from photocull.memory import rules as memory
+    seed(tmp_path, app_data, preset="trip")
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    bar.reason.setText("Wires cross the sky")
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    cid = window.corrections["DSC_001"]
+    bar.applies.summary.click()
+    bar.one_off.click()
+    assert not bar.applies.folder.isEnabled() and not bar.applies.preset.isEnabled()
+    bar.applies.preset.click()  # disabled: no effect
+    assert bar.applies.value() == "both"
+    assert memory.correction(window.store, cid)["applies_to"] == "both"
+    window._update_info()  # refreshed while one-off: still greyed
+    assert not bar.applies.folder.isEnabled()
+    bar.one_off.click()
+    assert bar.applies.folder.isEnabled() and bar.applies.preset.isEnabled()
+    bar.applies.preset.click()
+    assert memory.correction(window.store, cid)["applies_to"] == "folder"
+    _away_and_back(window)
+    assert bar.applies.folder.isEnabled()  # a reopened change with one-off off
+    closed(window)
+
+
+def test_tick_boxes_have_their_own_gray_style_without_the_accent():
+    """U9 (review X5, AESTHETICS): an outline on the control colour, a light-gray check, a
+    dim check when disabled; the accent stays for selection and focus."""
+    import re
+    from pathlib import Path
+
+    from photocull.ui import theme
+    rules = re.findall(r"QCheckBox[^{]*\{[^}]*\}", theme.STYLESHEET)
+    flat = " ".join(rules)
+    assert "QCheckBox::indicator {" in flat and "QCheckBox::indicator:checked {" in flat
+    assert "QCheckBox::indicator:disabled {" in flat
+    assert f"background: {theme.CONTROL}; border: 1px solid {theme.TEXT_DIM}" in flat
+    assert theme.ACCENT not in flat
+    assert f'stroke="{theme.TEXT}"' in Path(theme.CHECK).read_text(encoding="utf-8")
+    assert f'stroke="{theme.STAR_EMPTY}"' in Path(theme.CHECK_DISABLED).read_text(
+        encoding="utf-8")
+
+
+def test_applies_to_is_hidden_without_a_preset(app, tmp_path, app_data):
+    from photocull.memory import rules as memory
+    seed(tmp_path, app_data)
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    assert bar.reason.isVisible() and not bar.applies.isVisible()
+    bar.reason.setText("Too dark")
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    state = memory.correction(window.store, window.corrections["DSC_001"])
+    assert (state["applies_to"], state["scope"]) == ("both", "project")
+    closed(window)
+
+
+def test_not_this_time_keeps_where_the_draft_applies(app, tmp_path, app_data):
+    from photocull.memory import rules as memory
+    seed(tmp_path, app_data, preset="trip")
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    bar.applies.summary.click()
+    bar.applies.folder.click()  # preset only
+    bar.reason.setText("Wires spoil a landscape")
+    bar.one_off.click()
+    cid = window.corrections["DSC_001"]
+    assert memory.events(window.store, cid)[-1]["scope"] == "preset"
+    bar.one_off.click()  # undone: the draft becomes a preset rule
+    state = memory.correction(window.store, cid)
+    assert (state["applies_to"], state["scope"]) == ("preset", "preset")
+    closed(window)
+
+
+# ---- T-19 U10: every row of the tick control's state table (u10/README.md) ----
+
+def _saved_reason(tmp_path, app_data, reason="Wires cross the sky"):
+    """A corrected photo with a saved reason (ticked both) and the ticks opened."""
+    seed(tmp_path, app_data, preset="trip")
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    bar.reason.setText(reason)
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    bar.applies.summary.click()
+    return window, bar, window.corrections["DSC_001"]
+
+
+def _kinds(store, cid):
+    from photocull.memory import rules as memory
+    return [(e["kind"], e["text"], e["scope"]) for e in memory.events(store, cid)]
+
+
+def test_a_tick_with_an_empty_box_goes_to_the_saved_reason(app, tmp_path, app_data):
+    """Row 3 (review Y1, Proposed): an empty box stands for the saved reason, so a tick click is
+    saved at once to it, and the box shows the reason that took the tick."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.reason.setText("")
+    bar.applies.preset.click()  # folder only
+    assert memory.correction(window.store, cid)["applies_to"] == "folder"
+    assert _kinds(window.store, cid)[-1] == ("applies_to", None, "folder")
+    assert bar.reason.text() == "Wires cross the sky"
+    assert not bar.unsaved() and bar.saved.text() == "Saved as a rule"
+    _away_and_back(window)
+    assert bar.applies.value() == "folder"
+    closed(window)
+
+
+def _hk_wordings(window, folder):
+    """What housekeeping reads for the first correction of the folder: (reason_wordings texts,
+    reason_now). Only housekeeping treats wordings equal after trimming as one (U11, K1)."""
+    from photocull.memory import housekeeping as hk
+    from photocull.memory import rules as memory
+    data = hk.build_input(window.store, "project", memory.folder_key(folder))
+    corr = data.photos[0]["corrections"][0]
+    return [w["text"] for w in corr["reason_wordings"]], corr["reason_now"]
+
+
+def test_a_tick_beside_the_saved_reason_with_spaces_waits_for_enter(app, tmp_path, app_data):
+    """Row 2 (U11, K1): the box differs from the saved reason (spaces), so it is an edit as in
+    T-8: the tick waits for Enter, which saves the text as typed (main's bytes); housekeeping
+    still reads one wording."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.reason.setText("  Wires cross the sky ")
+    bar.applies.preset.click()
+    assert len(memory.events(window.store, cid)) == 1  # nothing written yet
+    assert bar.unsaved() and bar.saved.text() == "Not saved: Enter saves"
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    state = memory.correction(window.store, cid)
+    assert (state["text"], state["applies_to"], state["rule_version"]) == (
+        "  Wires cross the sky ", "folder", 2)
+    assert _hk_wordings(window, tmp_path) == (["Wires cross the sky"], "Wires cross the sky")
+    closed(window)
+
+
+def test_enter_on_the_saved_reason_with_spaces_saves_it_as_typed(app, tmp_path, app_data):
+    """Row 13 (U11, K1): the saved reason with a trailing space and the saved tick: Enter saves
+    the text as typed, as T-8 on main does (rule text with the space, version 2); housekeeping
+    reads one wording."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.reason.setText("Wires cross the sky ")
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    assert _kinds(window.store, cid) == [("reason", "Wires cross the sky", "both"),
+                                         ("reason", "Wires cross the sky ", "both")]
+    state = memory.correction(window.store, cid)
+    assert (state["text"], state["rule_version"]) == ("Wires cross the sky ", 2)
+    assert _hk_wordings(window, tmp_path) == (["Wires cross the sky"], "Wires cross the sky")
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)  # Enter again on exactly the saved text
+    assert len(memory.events(window.store, cid)) == 2  # writes nothing (U9)
+    closed(window)
+
+
+def test_text_edited_back_to_the_saved_reason_with_spaces_saves_it_as_typed(
+        app, tmp_path, app_data):
+    """Row 14 (U11, K1): a tick waited beside edited text, the text went back to the saved
+    reason with a trailing space; Enter saves the text as typed with the tick (main: the same
+    text with the dropdown's scope)."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.reason.setText("Wires cross every sky")
+    bar.applies.preset.click()  # waits
+    bar.reason.setText("Wires cross the sky ")
+    assert bar.saved.text() == "Not saved: Enter saves"
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    assert _kinds(window.store, cid) == [("reason", "Wires cross the sky", "both"),
+                                         ("reason", "Wires cross the sky ", "folder")]
+    state = memory.correction(window.store, cid)
+    assert (state["text"], state["applies_to"]) == ("Wires cross the sky ", "folder")
+    assert _hk_wordings(window, tmp_path) == (["Wires cross the sky"], "Wires cross the sky")
+    closed(window)
+
+
+def test_text_edited_back_to_exactly_the_saved_reason_saves_only_the_tick(
+        app, tmp_path, app_data):
+    """Row 14, exact text (U9/U10 kept): Enter saves the tick alone, no second wording."""
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.reason.setText("Wires cross every sky")
+    bar.applies.preset.click()  # waits
+    bar.reason.setText("Wires cross the sky")
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    assert _kinds(window.store, cid) == [("reason", "Wires cross the sky", "both"),
+                                         ("applies_to", None, "folder")]
+    closed(window)
+
+
+def test_the_last_tick_cannot_be_taken_off_and_nothing_is_written(app, tmp_path, app_data):
+    """Row 8 (review Y5): the refused click emits nothing and writes nothing."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.applies.preset.click()  # folder only, saved
+    before = memory.events(window.store, cid)
+    emitted = []
+    bar.applies.changed.connect(emitted.append)
+    bar.applies.folder.click()  # refused
+    assert emitted == [] and bar.applies.folder.isChecked() and bar.applies.value() == "folder"
+    assert memory.events(window.store, cid) == before
+    assert bar.saved.text() == "Saved as a rule"
+    closed(window)
+
+
+def test_a_waiting_tick_beside_the_saved_reason_survives_not_this_time(app, tmp_path, app_data):
+    """Row 18 (review Y2): a tick waiting beside text edited back to the saved reason is kept
+    through "Not this time" and back, as a draft is."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.reason.setText("Wires x")
+    bar.applies.preset.click()  # waits
+    bar.reason.setText("Wires cross the sky")  # back to the saved reason
+    bar.one_off.click()
+    assert bar.applies.value() == "folder"  # greyed, still showing the tick
+    bar.one_off.click()
+    state = memory.correction(window.store, cid)
+    assert (state["text"], state["applies_to"], state["state"]) == (
+        "Wires cross the sky", "folder", "active")
+    assert len(_reasons(window.store, cid)) == 1
+    assert bar.applies.value() == "folder" and bar.applies.folder.isEnabled()
+    closed(window)
+
+
+def test_enter_on_an_empty_box_saves_a_waiting_tick(app, tmp_path, app_data):
+    """Row 12 (Proposed): a tick waited beside edited text, then the box was cleared: the bar
+    still says "Not saved" and Enter saves the tick to the saved reason."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.reason.setText("Wires x")
+    bar.applies.preset.click()  # waits
+    bar.reason.setText("")
+    assert bar.unsaved() and bar.saved.text() == "Not saved: Enter saves"
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    assert memory.correction(window.store, cid)["applies_to"] == "folder"
+    assert _kinds(window.store, cid)[-1] == ("applies_to", None, "folder")
+    assert bar.reason.text() == "Wires cross the sky" and not bar.unsaved()
+    closed(window)
+
+
+def test_a_waiting_tick_with_an_empty_box_survives_not_this_time(app, tmp_path, app_data):
+    """Row 20: row 12's state, then "Not this time" on and off."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.reason.setText("Wires x")
+    bar.applies.folder.click()  # preset only, waits
+    bar.reason.setText("")
+    bar.one_off.click()
+    bar.one_off.click()
+    state = memory.correction(window.store, cid)
+    assert (state["text"], state["applies_to"]) == ("Wires cross the sky", "preset")
+    assert len(_reasons(window.store, cid)) == 1
+    closed(window)
+
+
+def test_a_tick_before_any_reason_survives_not_this_time(app, tmp_path, app_data):
+    """Row 21 (Proposed): with nothing to attach it to in the store, the bar keeps the tick
+    through "Not this time" and back, and the first reason takes it."""
+    from photocull.memory import rules as memory
+    seed(tmp_path, app_data, preset="trip")
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    bar.applies.summary.click()
+    bar.applies.folder.click()  # preset only, nothing typed
+    bar.one_off.click()
+    bar.one_off.click()
+    assert bar.applies.value() == "preset"
+    bar.reason.setText("Mist is lovely")
+    QTest.keyClick(bar.reason, Qt.Key.Key_Return)
+    cid = window.corrections["DSC_001"]
+    assert memory.correction(window.store, cid)["applies_to"] == "preset"
+    closed(window)
+
+
+def test_not_this_time_on_the_saved_reason_with_spaces_keeps_the_draft_as_typed(
+        app, tmp_path, app_data):
+    """Row 17 (U11, K1; final review Major 1, I-35): saved reason, a trailing space typed,
+    "Not this time" on and off: main restores 'Shadows are dark ' (the draft as typed) and
+    sends it; so does T-19. Housekeeping reads one wording."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data, reason="Shadows are dark")
+    QTest.keyClick(bar.reason, Qt.Key.Key_End)
+    QTest.keyClick(bar.reason, Qt.Key.Key_Space)
+    bar.one_off.click()
+    bar.one_off.click()
+    assert bar.reason.text() == "Shadows are dark "
+    state = memory.correction(window.store, cid)
+    assert (state["text"], state["rule_version"]) == ("Shadows are dark ", 2)
+    assert [r["text"] for r in memory.context_for(window.store, tmp_path, on=True).rules] == [
+        "Shadows are dark "]
+    assert _hk_wordings(window, tmp_path) == (["Shadows are dark"], "Shadows are dark")
+    closed(window)
+
+
+def test_a_removed_rule_shows_as_off(app, tmp_path, app_data):
+    """Row 10 (Proposed): a rule in state 'removed' (stores of 2026-12-07) is off: the bar shows
+    "Not this time" on, ticks and box greyed; the toggle off switches the rule on again."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    closed(window)
+    from photocull.store.db import Store
+    store = Store(app_data)
+    store.execute("UPDATE rules SET state='removed'")
+    store.close()
+    window = opened(tmp_path)
+    wait_until(lambda: not window.viewer.correction.isHidden())
+    bar = window.viewer.correction
+    assert bar.one_off.isChecked()
+    assert not bar.applies.folder.isEnabled() and not bar.reason.isEnabled()
+    assert bar.saved.text() == "Not this time: rule off"
+    bar.one_off.click()
+    state = memory.correction(window.store, cid)
+    assert (state["state"], state["text"]) == ("active", "Wires cross the sky")
+    assert bar.applies.folder.isEnabled() and bar.reason.isEnabled()
+    assert len(_reasons(window.store, cid)) == 1
+    closed(window)
+
+
+def test_deleting_the_current_rule_starts_the_ticks_afresh(app, tmp_path, app_data):
+    """Row 26 (guard): after the current change's rule is deleted the ticks are back to both."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.applies.preset.click()  # folder only, saved
+    bar.one_off.click()
+    bar.rule_deletes[cid].click()
+    assert memory.correction(window.store, cid)["state"] == "deleted"
+    assert bar.applies.value() == "both" and not bar.one_off.isChecked()
+    assert bar.reason.text() == "" and bar.applies.folder.isEnabled()
+    closed(window)
+
+
+def test_deleting_a_draft_only_line_starts_the_ticks_afresh(app, tmp_path, app_data):
+    """Row 26 for a draft kept by "Not this time" without any saved reason (round 3, H1)."""
+    from photocull.memory import rules as memory
+    seed(tmp_path, app_data, preset="trip")
+    window = opened(tmp_path)
+    bar = window.viewer.correction
+    QTest.keyClick(window, Qt.Key.Key_1)
+    bar.reason.setText("Draft only")
+    bar.applies.summary.click()
+    bar.applies.folder.click()  # preset only
+    bar.one_off.click()
+    cid = window.corrections["DSC_001"]
+    bar.rule_deletes[cid].click()
+    assert memory.correction(window.store, cid)["state"] == "deleted"
+    assert bar.applies.value() == "both" and not bar.one_off.isChecked()
+    closed(window)
+
+
+def test_not_this_time_after_a_delete_shows_as_on_and_keeps_its_draft(app, tmp_path, app_data):
+    """Rows 32, 33 (U10 review F1, F2): after the current rule is deleted, "Not this time" opens
+    the change again: the toggle and its label agree after switching photo and back, and a
+    draft typed then becomes a new rule when it is undone."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.one_off.click()
+    bar.rule_deletes[cid].click()
+    bar.one_off.click()  # on, nothing typed
+    _away_and_back(window)
+    assert bar.one_off.isChecked() and bar.saved.text() == "Not this time"
+    assert not bar.reason.isEnabled()
+    bar.one_off.click()  # off again, nothing typed: deleted as before (review G1)
+    assert memory.correction(window.store, cid)["state"] == "deleted"
+    assert not bar.one_off.isChecked() and bar.saved.text() == ""
+    bar.reason.setText("New wording typed")
+    bar.applies.folder.click()  # preset only
+    bar.one_off.click()
+    bar.one_off.click()
+    state = memory.correction(window.store, cid)
+    assert (state["state"], state["text"], state["applies_to"]) == (
+        "active", "New wording typed", "preset")
+    rules = window.store.execute("SELECT id, state FROM rules ORDER BY id")
+    assert [r["state"] for r in rules] == ["deleted", "active"]  # a new rule
+    closed(window)
+
+
+def test_the_history_switch_of_the_current_change_keeps_a_waiting_tick(app, tmp_path, app_data):
+    """Row 18 by the history line's switch (the same as "Not this time")."""
+    from photocull.memory import rules as memory
+    window, bar, cid = _saved_reason(tmp_path, app_data)
+    bar.reason.setText("Wires x")
+    bar.applies.preset.click()  # waits
+    bar.reason.setText("Wires cross the sky")
+    bar.rule_switches[cid].click()  # off
+    bar.rule_switches[cid].click()  # on again
+    state = memory.correction(window.store, cid)
+    assert (state["state"], state["applies_to"]) == ("active", "folder")
+    assert len(_reasons(window.store, cid)) == 1
     closed(window)
 
 
