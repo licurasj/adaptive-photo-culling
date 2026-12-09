@@ -345,10 +345,11 @@ def test_a_cli_prints_first_look_and_zoom_counts(tmp_path, monkeypatch, capsys):
 
 def app_patterns():
     """The app window's patterns for the command line's printed lines, from the window itself:
-    the ok, failed and other photo patterns (tried in that order) and the summary pattern."""
+    the ok, failed, refused and other photo patterns (tried in that order, as the window's
+    _out_line does) and the summary pattern."""
     run_panel = pytest.importorskip("photocull.ui.run_panel")
-    return ((run_panel._PHOTO_OK, run_panel._PHOTO_FAILED, run_panel._PHOTO_OTHER),
-            run_panel._SUMMARY)
+    return ((run_panel._PHOTO_OK, run_panel._PHOTO_FAILED, run_panel._PHOTO_REFUSED,
+             run_panel._PHOTO_OTHER), run_panel._SUMMARY)
 
 
 def app_reads(line):
@@ -363,7 +364,7 @@ def app_reads(line):
 
 
 def test_a_printed_lines_read_by_the_app_as_with_zoom_off(tmp_path, monkeypatch, capsys):
-    (photo_ok, _failed, _other), app_summary = app_patterns()
+    (photo_ok, _failed, photo_refused, _other), app_summary = app_patterns()
     plans = iter([[(70, AREA), (20, None)],  # ok, zoom done
                   [(10, None, "not_photograph")],  # refused
                   ["x", "x"],  # failed
@@ -406,12 +407,26 @@ def test_a_printed_lines_read_by_the_app_as_with_zoom_off(tmp_path, monkeypatch,
             assert photo_ok.match(line) and "[first " in line
         else:
             assert line == off_line  # refused and failed lines exactly as without the zoom
+        if result["status"] == "refused":
+            assert app_reads(line)[0] == photo_refused.pattern
     summary, zoom_line = lines[6], lines[7]
     assert app_reads(summary) == ("summary", None)
     assert app_summary.match(summary)["done"] == "4" and "zoom" not in summary
+    assert app_summary.match(summary)["refused"] == "1"
     assert zoom_line == ("zoom done 1, no area named 1, detail call failed 1, areas shrunk 0, "
                          "areas widened 0")
     assert app_reads(zoom_line) == (None, None) and len(lines) == 8
+    # A reason with a line break and runs of spaces: the zoom-on line stays one line, read
+    # like the zoom-off line, with the note after "(N calls)" and the reason collapsed.
+    stem, done = next((stem, r) for stem, r in seen if r.get("zoom", {}).get("status") == "done")
+    messy = {**done, "reason": "sharp  eye\nsoft   wing\r\n\tbehind"}
+    line = original(stem, messy)
+    off_line = original(stem, {k: v for k, v in messy.items() if k != "zoom"})
+    assert "\n" not in line and "\r" not in line and "  " not in line
+    assert line.endswith(f"calls) [first {done['zoom']['first_score']}, zoom done] "
+                         "sharp eye soft wing behind")
+    assert app_reads(line) == app_reads(off_line) == (photo_ok.pattern, stem)
+    assert photo_ok.match(line)["score"] == str(done["score"])
 
 
 # ---- A, floor: an area whose crop would be under ZOOM_MIN_LONG_SIDE px is widened ----

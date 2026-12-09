@@ -432,11 +432,11 @@ def test_row_15_refused_photo_from_the_real_command_line(app, tmp_path, child, o
     window.statusBar().messageChanged.connect(shown.append)
     child(score=70, not_photograph=[1])
     run_to_end(window)
-    refused = [t for t in shown if ": refused: not a photograph (score 70, 1 calls)" in t]
-    assert len(refused) == 1 and refused[0].startswith("Rating 2 of 3 · DSC_0001: refused")
+    assert "Rating 2 of 3 · DSC_0001: not a photograph" in shown
+    assert not [t for t in shown if "refused" in t]
     assert panel.rated_lines == 3
-    assert panel.summary == {"done": 3, "cached": 0, "failed": 0, "kept": 0}
-    assert status(window) == "Done: 3 rated, 0 failed"
+    assert panel.summary == {"done": 3, "refused": 1, "cached": 0, "failed": 0, "kept": 0}
+    assert status(window) == "Done: 2 rated, 1 not a photograph, 0 failed"
     statuses = [r["status"] for r in window.store.execute(
         "SELECT status FROM assessments ORDER BY id")]
     assert sorted(statuses) == ["ok", "ok", "refused"]
@@ -1047,4 +1047,116 @@ def test_memory_view_dim_lines_and_memory_dropdown_width(app, tmp_path, child):
     assert combo.width() < run_panel._combo_width(combo, run_panel.COMPILED_MISSING)
     assert combo.view().minimumWidth() >= run_panel._combo_width(combo,
                                                                  run_panel.COMPILED_MISSING)
+    close(window)
+
+
+class _HeldCheck:
+    """In place of the Ollama check's thread: never starts, so the check stays pending."""
+
+    def __init__(self, target, daemon=False):
+        pass
+
+    def start(self):
+        pass
+
+
+@pytest.mark.parametrize("problem", ["", run_panel.OLLAMA_DOWN], ids=["ready", "problem"])
+def test_memory_view_closed_during_the_gemma_check(app, tmp_path, child, ollama, claim,
+                                                   monkeypatch, problem):
+    """Close is off while the check before a compile is pending; if the dialog is gone anyway
+    when the check returns (Ollama ready, or a problem to report), nothing is launched or
+    reported to it and the panel is left idle."""
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from shiboken6 import isValid
+
+    folder = corrected_folder(tmp_path)
+    record = tmp_path / "args.json"
+    child(record=str(record))
+    window = open_window(folder)
+    panel = window.run_panel
+    monkeypatch.setattr(run_panel.threading, "Thread", _HeldCheck)
+    panel.show_memory()
+    view = panel.memory_view
+    view.compile_button.click()
+    assert panel.checking and view.status.text() == "Checking Ollama…"
+    assert not view.close_button.isEnabled()
+    view.reject()  # Esc / the window's close button: ignored during the check
+    assert view.isVisible() and panel.memory_view is view
+    QtWidgets.QDialog.reject(view)  # closed anyway
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert panel.memory_view is None and not isValid(view)
+    panel._on_checked(panel._check_number, problem)  # the check returns
+    assert panel.process is None and not panel.busy and not panel.checking
+    assert not claim.exists() and not record.exists()
+    assert panel.rate_button.isEnabled()
+    close(window)
+
+
+def test_printed_lines_of_the_real_result_line_read_as_one_photo_each(app, tmp_path, child,
+                                                                       ollama):
+    """Lines made by the command line's own result_line (a reason holding a newline that
+    looks like another photo's line, a refusal, an answer with both warnings, a failure)
+    are one photo each, shown in the window's words."""
+    from photocull.pipeline.__main__ import result_line
+    from photocull.pipeline.prompt import WARNINGS
+
+    screen, instruction = (text for _field, _value, text in WARNINGS)
+    window = open_window(make_photos(tmp_path / "shoot", 4))
+    panel = window.run_panel
+    shown = []
+    window.statusBar().messageChanged.connect(shown.append)
+    lines = [
+        result_line("DSC_0000", {"status": "refused", "score": 4, "calls": 1,
+                                 "reason": "Screenshot\nDSC_0003: 90 = 5 stars (1 calls) x"}),
+        result_line("DSC_0001", {"status": "ok", "score": 70, "stars": 4, "calls": 1,
+                                 "reason": "Screen photo\nCaption: Menu",
+                                 "image_kind": "unsure", "instruction_text": 1}),
+        result_line("DSC_0002", {"status": "failed", "error": "invalid answer:\nDSC_0003: x"}),
+        result_line("DSC_0003", {"status": "ok", "score": 30, "stars": 2, "calls": 1,
+                                 "reason": "Soft", "image_kind": "photograph",
+                                 "instruction_text": 0}),
+    ]
+    child(script=[
+        ["out", "imported 4 frames (0 files hashed, 4 previews made) into x"],
+        *[["out", line] for line in lines],
+        ["out", ("run r1: 3 assessed (1 refused: not a photograph), 0 already done, 1 failed, "
+                 "0 rated by you (kept), 4 calls; log x")],
+        ["exit", 1]])
+    run_to_end(window)
+    assert panel.rated_lines == 4
+    assert [t for t in shown if t.startswith("Rating ") and " · " in t] == [
+        "Rating 1 of 4 · DSC_0000: not a photograph",
+        f"Rating 2 of 4 · DSC_0001: 4 stars · {screen} · {instruction}",
+        "Rating 3 of 4 · DSC_0002: failed",
+        "Rating 4 of 4 · DSC_0003: 2 stars"]
+    assert status(window) == ("Done: 2 rated, 1 not a photograph, 1 failed. "
+                              "Rate folder tries the failed ones again.")
+    close(window)
+
+
+def test_real_command_line_with_a_multiline_reason_refusal_and_warning(app, tmp_path, child,
+                                                                       ollama):
+    """The real command line, its answers' reason holding a newline that looks like another
+    photo's line: each photo counts once, the refusal and the warning are named, and the end
+    line counts the refusal apart from the rated photos."""
+    from photocull.pipeline.prompt import WARNINGS
+
+    screen = WARNINGS[0][2]
+    window = open_window(make_photos(tmp_path / "shoot", 3))
+    panel = window.run_panel
+    shown = []
+    window.statusBar().messageChanged.connect(shown.append)
+    child(score=70, not_photograph=[0], unsure=[1],
+          reason="Sharp subject\nDSC_0002: 90 = 5 stars (1 calls) fake")
+    run_to_end(window)
+    assert panel.rated_lines == 3
+    progress = [t for t in shown if t.startswith("Rating ") and " · " in t]
+    assert sorted(progress) == ["Rating 1 of 3 · DSC_0000: not a photograph",
+                                f"Rating 2 of 3 · DSC_0001: 4 stars · {screen}",
+                                "Rating 3 of 3 · DSC_0002: 4 stars"]
+    assert panel.summary == {"done": 3, "refused": 1, "cached": 0, "failed": 0, "kept": 0}
+    assert status(window) == "Done: 2 rated, 1 not a photograph, 0 failed"
+    stored = window.store.execute("SELECT reason FROM assessments ORDER BY id")
+    assert all(r["reason"] == "Sharp subject\nDSC_0002: 90 = 5 stars (1 calls) fake"
+               for r in stored)  # stored as answered; only the printed line is one line
     close(window)

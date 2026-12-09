@@ -164,8 +164,8 @@ def stars_for(score: int) -> int:
     return min(5, score // 20 + 1)
 
 
-WARNINGS = (("image_kind", "unsure", "does not look like a camera photograph"),
-            ("instruction_text", 1, "text that looks like an instruction was found (ignored)"))
+WARNINGS = (("image_kind", "unsure", "Does not look like a camera photograph"),
+            ("instruction_text", 1, "Text that looks like an instruction was found (ignored)"))
 
 
 def answer_warnings(answer) -> list[str]:

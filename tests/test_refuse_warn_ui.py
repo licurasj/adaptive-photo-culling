@@ -60,8 +60,8 @@ def test_rows2_to_4_viewer_shows_stars_and_both_warnings(window):
     window.grid.setCurrentIndex(window.model.index(2))
     text = window.viewer.model_view.text()
     assert "★★★★ · 72/100" in text
-    assert "does not look like a camera photograph" in text
-    assert "text that looks like an instruction was found (ignored)" in text
+    assert "Does not look like a camera photograph" in text
+    assert "Text that looks like an instruction was found (ignored)" in text
 
 
 def test_row5_apply_skips_refused_photos(window, tmp_path):

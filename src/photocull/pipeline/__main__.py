@@ -68,19 +68,26 @@ def _compiled_preflight(data_dir: Path, args) -> tuple[bool, bool]:
     return known, eligible
 
 
+def _one_line(text) -> str:
+    """Printed text on one line: the window reads each printed line as one photo."""
+    return " ".join(str(text).split())
+
+
 def result_line(stem: str, result) -> str:
-    """One printed line per photo: the stars, a refusal (score kept) or the failure. With the
-    required zoom on, a rated line carries "[first N, zoom STATUS]" after "(N calls)"; the line's
-    start keeps the same form, which the app window reads."""
+    """One printed line per photo: the stars, a refusal (score kept) or the failure. The
+    reason and the error are printed on one line (only here: what is stored is unchanged).
+    With the required zoom on, a rated line carries "[first N, zoom STATUS]" after "(N calls)";
+    the line's start keeps the same form, which the app window reads."""
+    reason = _one_line(result["reason"])[:90] if result["status"] in ("ok", "refused") else ""
     zoom = result.get("zoom")
     note = f"[first {zoom['first_score']}, zoom {zoom['status']}] " if zoom else ""
     if result["status"] == "refused":
         return (f"{stem}: refused: not a photograph (score {result['score']}, "
-                f"{result['calls']} calls) {result['reason'][:90]}")
+                f"{result['calls']} calls) {reason}")
     if result["status"] != "ok":
-        return f"{stem}: FAILED {result.get('error')}"
+        return f"{stem}: FAILED {_one_line(result.get('error'))}"
     line = (f"{stem}: {result['score']} = {result['stars']} stars "
-            f"({result['calls']} calls) {note}{result['reason'][:90]}")
+            f"({result['calls']} calls) {note}{reason}")
     return " · ".join([line, *answer_warnings(result)])
 
 

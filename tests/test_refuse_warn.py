@@ -23,11 +23,11 @@ from photocull.pipeline.prompt import (
 )
 from photocull.store.db import SCHEMA_VERSION, Store
 from photocull.store.importer import import_folder
-from photocull.ui.main_window import model_view_text
+from photocull.ui.main_window import caution, model_view_text
 from test_pipeline import FakeBackend, image_id_of
 
-SCREEN = "does not look like a camera photograph"
-INSTRUCTION = "text that looks like an instruction was found (ignored)"
+SCREEN = "Does not look like a camera photograph"
+INSTRUCTION = "Text that looks like an instruction was found (ignored)"
 
 
 def answer_with(score=70, image_kind="photograph", instruction_text=False, **extra):
@@ -220,7 +220,7 @@ def test_row5_viewer_says_not_a_photograph_with_reason_and_no_stars(store, frame
     _, stored = run_one(store, frames, score=12, image_kind="not_photograph",
                         instruction_text=True, reason="A screenshot of a <menu> & text")
     view = model_view_text(dict(stored))
-    assert view.startswith("Model (fake-model): Not a photograph")
+    assert view.startswith(f"Model (fake-model): {caution()}Not a photograph")
     assert "A screenshot of a &lt;menu> &amp; text" in view
     assert "★" not in view and "/100" not in view
 
@@ -261,7 +261,7 @@ def test_row7_cached_refused_answer_is_not_asked_again(store, frames):
     assert (summary.cached, summary.done, summary.calls) == (1, 0, 0) and backend.sent == []
     row = store.latest_assessment([frames[0].source_hash])
     assert row["status"] == "refused" and model_view_text(dict(row)).startswith(
-        "Model (fake-model): Not a photograph")
+        f"Model (fake-model): {caution()}Not a photograph")
 
 
 def test_row7_failed_answer_is_still_asked_again(store, frames):
@@ -320,3 +320,21 @@ def test_row8_read_only_open_of_an_old_store_still_works(tmp_path):
         assert s.latest_ok_assessment(["h1"])["stars"] == 4
     finally:
         s.close()
+
+
+def test_printed_line_keeps_a_multiline_reason_or_error_on_one_line():
+    """The window reads each printed line as one photo: a reason or error holding newlines
+    is printed on one line (whitespace runs become one space) before the 90-character cut;
+    the answer itself is not changed."""
+    reason = "Screenshot\nCaption:  Menu\r\n\tsecond part"
+    refused = {"status": "refused", "score": 4, "calls": 1, "reason": reason}
+    assert result_line("P0", refused) == ("P0: refused: not a photograph (score 4, 1 calls) "
+                                          "Screenshot Caption: Menu second part")
+    assert refused["reason"] == reason
+    ok = {"status": "ok", "score": 65, "stars": 4, "calls": 1, "image_kind": "unsure",
+          "instruction_text": 0, "reason": "Sharp\n" + "x" * 100}
+    line = result_line("P0", ok)
+    assert "\n" not in line
+    assert line == f"P0: 65 = 4 stars (1 calls) Sharp {'x' * 84} · {SCREEN}"
+    failed = {"status": "failed", "error": "invalid answer:\n  missing score"}
+    assert result_line("P0", failed) == "P0: FAILED invalid answer: missing score"

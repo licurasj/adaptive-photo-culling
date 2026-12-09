@@ -6,6 +6,7 @@ MainWindow only arranges them, so other layouts can rearrange the same panes.
 from __future__ import annotations
 
 from datetime import datetime
+from functools import cache
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -13,7 +14,9 @@ from PySide6.QtCore import (
     QBuffer,
     QByteArray,
     QObject,
+    QPoint,
     QPointF,
+    QRect,
     QRectF,
     QRunnable,
     QSize,
@@ -25,6 +28,7 @@ from PySide6.QtGui import (
     QAction,
     QColor,
     QFont,
+    QIcon,
     QImage,
     QImageIOHandler,
     QImageReader,
@@ -214,14 +218,21 @@ class _AnswersJob(QRunnable):
         signals.answers_ready.emit(generation, answers, ok_answers, hashes, corrections)
 
 
-def model_view_text(answer: dict | None) -> str:
-    """The model's view of one frame, as rich text for the viewer."""
+def caution(dim: bool = False) -> str:
+    """The caution triangle as an inline image of the viewer's rich text."""
+    path = theme.WARNING_DIM if dim else theme.WARNING
+    return f'<img src="{path}" width="14" height="13" style="vertical-align: middle">&nbsp;'
+
+
+def model_view_text(answer: dict | None, dim: bool = False) -> str:
+    """The model's view of one frame, as rich text for the viewer. A refusal and each
+    warning start with a caution triangle; dim matches the dimmed text once the user rated."""
     if answer is None:
         return "Model: not assessed"
     who = f"Model ({answer['model']})"
     reason = (answer.get("reason") or "").replace("&", "&amp;").replace("<", "&lt;")
     if answer["status"] == "refused":
-        return f"{who}: Not a photograph<br>{reason}"
+        return f"{who}: {caution(dim)}Not a photograph<br>{reason}"
     if answer["status"] != "ok":
         return f"{who}: no answer · {answer.get('error') or 'failed'}"
     flags = []
@@ -233,7 +244,7 @@ def model_view_text(answer: dict | None) -> str:
         flags.append("from RAW preview")
     if answer.get("error"):
         flags.append(answer["error"])
-    flags += answer_warnings(answer)
+    flags += [caution(dim) + text for text in answer_warnings(answer)]
     head = f"{who}: {'★' * answer['stars']} · {answer['score']}/100"
     if flags:
         head += " · " + " · ".join(flags)
@@ -258,6 +269,7 @@ class FrameModel(QAbstractListModel):
         self.ratings_complete = False  # the background rating read of the folder has finished
         self.thumbs: dict[str, QPixmap] = {}
         self.suggestions: dict[str, int] = {}  # stem -> the model's stars (shown faded if unrated)
+        self.refused: set[str] = set()  # stems the model's latest answer says are not photographs
         self._requested: set[str] = set()
         self._rated_here: set[str] = set()  # rated in the app since the folder was opened
         self._times: dict[str, datetime] = {}
@@ -280,6 +292,7 @@ class FrameModel(QAbstractListModel):
         self.ratings_complete = False
         self.thumbs.clear()
         self.suggestions.clear()
+        self.refused.clear()
         self._requested.clear()
         self._rated_here.clear()
         self._times.clear()
@@ -293,6 +306,10 @@ class FrameModel(QAbstractListModel):
         if self.rating(row) != 0:
             return 0
         return self.suggestions.get(self.frames[row].stem, 0)
+
+    def is_refused(self, row: int) -> bool:
+        """The model's latest answer for this frame says it is not a photograph."""
+        return self.frames[row].stem in self.refused
 
     def rowCount(self, parent=None) -> int:
         return 0 if parent is not None and parent.isValid() else len(self.frames)
@@ -460,6 +477,12 @@ TILE_SIZE = QSize(
 )
 
 
+@cache
+def _caution_icon() -> QIcon:
+    """The caution triangle drawn next to a refused photo's name (svg, sharp at any scale)."""
+    return QIcon(theme.WARNING)
+
+
 class ThumbnailDelegate(QStyledItemDelegate):
     """One tile: thumbnail, file name, formats, filled stars on their own line, colour strip."""
 
@@ -493,7 +516,18 @@ class ThumbnailDelegate(QStyledItemDelegate):
         centre = Qt.AlignmentFlag.AlignCenter
         painter.setPen(text)
         painter.setFont(_font(13))
-        painter.drawText(QRectF(rect.left(), y, rect.width(), _NAME_H), centre, frame.stem)
+        name = QRectF(rect.left(), y, rect.width(), _NAME_H)
+        if model.is_refused(row):  # not a photograph: a caution triangle before the name
+            gap, size = 4, QSize(14, 13)
+            width = size.width() + gap + painter.fontMetrics().horizontalAdvance(frame.stem)
+            left = rect.left() + max(0.0, (rect.width() - width) / 2)
+            top = y + (_NAME_H - size.height()) / 2
+            _caution_icon().paint(painter, QRect(QPoint(round(left), round(top)), size))
+            name.setLeft(left + size.width() + gap)
+            painter.drawText(name, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                             frame.stem)
+        else:
+            painter.drawText(name, centre, frame.stem)
         y += _NAME_H
         mark = "" if model.consistent(row) else "  ≠ files disagree"
         painter.setPen(dim)
@@ -1206,7 +1240,7 @@ class ViewerPane(QWidget):
         # Once the user has rated the frame the model's view stays readable but dimmed.
         colour = theme.TEXT_DIM if rating != 0 else theme.TEXT
         self.model_view.setStyleSheet(f"color: {colour}; padding: 0 {theme.SPACE // 2}px;")
-        self.model_view.setText(model_view_text(answer))
+        self.model_view.setText(model_view_text(answer, dim=rating != 0))
 
     def clear(self) -> None:
         """No current frame: no image, no file info, rating bar off."""
@@ -1364,6 +1398,7 @@ class MainWindow(QMainWindow):
         self.ok_answers = {}
         self._saved_corrections = {}
         self.model.suggestions = {}
+        self.model.refused = set()
         self.model.pool.start(_AnswersJob(self._signals, self._answers_generation,
                                           list(self.model.frames), self.store))
 
@@ -1372,12 +1407,16 @@ class MainWindow(QMainWindow):
             return
         # Frames rated before this arrived were looked up then (_look_up); keep those.
         self.answers = answers | self.answers
-        self.ok_answers = ok_answers | self.ok_answers
+        # A frame already looked up here (it has hashes) keeps that lookup, even when it found
+        # no successful answer: this job's older reading must not bring back stale stars.
+        self.ok_answers = ({stem: a for stem, a in ok_answers.items()
+                            if stem not in self.frame_hashes} | self.ok_answers)
         self.frame_hashes = hashes | self.frame_hashes
         self.source_hashes = {stem: order[0] for stem, order in self.frame_hashes.items()}
         self._saved_corrections = corrections
         self._restore_corrections()
         self.model.suggestions = {stem: a["stars"] for stem, a in self.ok_answers.items()}
+        self.model.refused = {stem for stem, a in self.answers.items() if a["status"] == "refused"}
         self._answers_loaded = True
         self._update_apply()
         if self.model.frames:
@@ -1797,10 +1836,17 @@ class MainWindow(QMainWindow):
             latest = self.store.latest_assessment(order)
             if latest is not None:
                 self.answers[stem] = dict(latest)
+            if latest is not None and latest["status"] == "refused":
+                self.model.refused.add(stem)
+            else:
+                self.model.refused.discard(stem)
             ok = self.store.latest_ok_assessment(order)
             if ok is not None:
                 self.ok_answers[stem] = dict(ok)
                 self.model.suggestions[stem] = ok["stars"]
+            else:  # a newer refusal: the older stars are no longer a suggestion
+                self.ok_answers.pop(stem, None)
+                self.model.suggestions.pop(stem, None)
             index = self.model.index(row)
             self.model.dataChanged.emit(index, index)  # the current frame's line follows
 
