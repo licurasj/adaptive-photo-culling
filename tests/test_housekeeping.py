@@ -410,11 +410,12 @@ def test_compiled_mode_without_any_version_stops(store, folder, monkeypatch, cap
     assert "no active compiled memory for this project" in capsys.readouterr().err
 
 
-# Run header values before T-19 for the fake backend (long texts by their sha256).
+# Run header values before T-19 for the fake backend (long texts by their sha256; prompt
+# hash and system text as changed by the refuse-and-warn prompt).
 HEADER_VALUES = {
     "kind": "run", "backend": "fake", "model": "fake-model", "settings": {"temperature": 0},
-    "prompt_sha": "6999cf56d054a3d0",
-    "system_text": "d1e38daaa8e691a5cd5325faf1e16d667414f58d93f0cd0611e8040784fd15f7",
+    "prompt_sha": "52840767da43fbfb",
+    "system_text": "54b9d470b91011e1f0f9f04f44a901d563c0e82b30443b7b76628f31bfb101af",
     "criteria_text": "d4ab7b7d5167bc69c68ffb5728ad001f8b5656575de507d732de9a46c6470dc5",
     "frames": 3, "preview_settings": {"version": 1, "long_edge": 1024, "quality": 85,
                                       "resample": "lanczos", "exif_transpose": True,

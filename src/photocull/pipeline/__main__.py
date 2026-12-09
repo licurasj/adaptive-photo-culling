@@ -36,6 +36,7 @@ from photocull.memory.housekeeping import (
 from photocull.memory.rules import context_for, folder_key
 from photocull.pipeline.assess import RateLimited, assess_frames
 from photocull.pipeline.backends import Gemini, Ollama
+from photocull.pipeline.prompt import answer_warnings
 from photocull.store.db import Store, default_data_dir
 from photocull.store.importer import import_folder
 
@@ -60,6 +61,18 @@ def _compiled_preflight(data_dir: Path, args) -> tuple[bool, bool]:
     finally:
         store.close()
     return known, eligible
+
+
+def result_line(stem: str, result) -> str:
+    """One printed line per photo: the stars, a refusal (score kept) or the failure."""
+    if result["status"] == "refused":
+        return (f"{stem}: refused: not a photograph (score {result['score']}, "
+                f"{result['calls']} calls) {result['reason'][:90]}")
+    if result["status"] != "ok":
+        return f"{stem}: FAILED {result.get('error')}"
+    line = (f"{stem}: {result['score']} = {result['stars']} stars "
+            f"({result['calls']} calls) {result['reason'][:90]}")
+    return " · ".join([line, *answer_warnings(result)])
 
 
 def main(argv=None) -> int:
@@ -146,11 +159,7 @@ def main(argv=None) -> int:
     frames = imported.frames[: args.limit] if args.limit else imported.frames
 
     def show(item, result):
-        if result["status"] == "ok":
-            print(f"{item.frame.stem}: {result['score']} = {result['stars']} stars "
-                  f"({result['calls']} calls) {result['reason'][:90]}")
-        else:
-            print(f"{item.frame.stem}: FAILED {result.get('error')}")
+        print(result_line(item.frame.stem, result))
 
     try:
         summary = assess_frames(store, frames, backend, on_result=show, settings=settings,
@@ -158,7 +167,8 @@ def main(argv=None) -> int:
     except RateLimited as exc:
         print("stopped:", exc)
         return 3
-    print(f"run {summary.run_id}: {summary.done} assessed, {summary.cached} already done, "
+    refused = f" ({summary.refused} refused: not a photograph)" if summary.refused else ""
+    print(f"run {summary.run_id}: {summary.done} assessed{refused}, {summary.cached} already done, "
           f"{summary.failed} failed, {summary.kept_rated} rated by you (kept), {summary.calls} calls; "
           f"log {summary.log_path}")
     return 0 if summary.failed == 0 else 1

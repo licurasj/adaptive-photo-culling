@@ -19,7 +19,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
 
-SCHEMA_VERSION = 4  # 3: rule state 'deleted' and 'deleted' events; 4: corrections.previous_stars
+SCHEMA_VERSION = 5  # 3: rule state 'deleted' and 'deleted' events; 4: corrections.previous_stars;
+# 5: assessments.image_kind and instruction_text
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
@@ -66,7 +67,7 @@ CREATE TABLE IF NOT EXISTS assessments (
     prompt_sha TEXT NOT NULL,
     preview_key TEXT NOT NULL,
     preview_source TEXT NOT NULL,    -- 'jpeg' or 'raw-embedded'
-    status TEXT NOT NULL,            -- 'ok' or 'failed'
+    status TEXT NOT NULL,            -- 'ok', 'failed' or 'refused' (not a photograph: no stars)
     score INTEGER,
     stars INTEGER,
     reason TEXT,
@@ -75,7 +76,9 @@ CREATE TABLE IF NOT EXISTS assessments (
     error TEXT,
     calls INTEGER NOT NULL,          -- model calls made for this answer (retries and detail included)
     log_path TEXT NOT NULL,          -- the JSONL call log holding every call's full text
-    memory TEXT                      -- JSON: memory on/off, preset, rule ids sent (NULL before T-8)
+    memory TEXT,                     -- JSON: memory on/off, preset, rule ids sent (NULL before T-8)
+    image_kind TEXT,                 -- 'photograph', 'not_photograph' or 'unsure'; NULL before v5
+    instruction_text INTEGER         -- 1 when text in the image addresses the rater; NULL before v5
 );
 CREATE INDEX IF NOT EXISTS assessments_source ON assessments (source_hash);
 CREATE INDEX IF NOT EXISTS assessments_cache ON assessments (cache_key);
@@ -268,6 +271,10 @@ class Store:
             columns = {r[1] for r in self._db.execute("PRAGMA table_info(assessments)")}
             if "memory" not in columns:  # store made before T-8
                 self._db.execute("ALTER TABLE assessments ADD COLUMN memory TEXT")
+            if "image_kind" not in columns:  # store made before version 5: NULL = photograph
+                self._db.execute("ALTER TABLE assessments ADD COLUMN image_kind TEXT")
+            if "instruction_text" not in columns:  # NULL = no instruction text
+                self._db.execute("ALTER TABLE assessments ADD COLUMN instruction_text INTEGER")
             columns = {r[1] for r in self._db.execute("PRAGMA table_info(corrections)")}
             if "previous_stars" not in columns:  # store made before version 4
                 self._db.execute("ALTER TABLE corrections ADD COLUMN previous_stars INTEGER")
@@ -399,9 +406,11 @@ class Store:
         return rows[0]["id"]
 
     def assessment_for_cache_key(self, cache_key: str) -> sqlite3.Row | None:
-        """The latest successful assessment with this cache key (a cache hit), or None."""
+        """The latest answered assessment with this cache key (a cache hit), or None. A refused
+        answer (not a photograph) is an answer too, so it is not asked again every run."""
         rows = self.execute(
-            "SELECT * FROM assessments WHERE cache_key=? AND status='ok' ORDER BY id DESC LIMIT 1",
+            "SELECT * FROM assessments WHERE cache_key=? AND status IN ('ok', 'refused') "
+            "ORDER BY id DESC LIMIT 1",
             (cache_key,),
         )
         return rows[0] if rows else None
@@ -419,14 +428,15 @@ class Store:
 
     def latest_ok_assessment(self, source_hashes) -> sqlite3.Row | None:
         """Newest successful assessment for any of these files (by time of recording, whichever
-        file it was made from), or None."""
+        file it was made from), or None. A newer refusal (not a photograph) hides an older
+        successful answer, so no stars are suggested for it; a newer failure does not."""
         hashes = list(source_hashes)
         if not hashes:
             return None
         rows = self.execute(
-            f"SELECT * FROM assessments WHERE status='ok' AND source_hash IN "
+            f"SELECT * FROM assessments WHERE status IN ('ok', 'refused') AND source_hash IN "
             f"({', '.join('?' for _ in hashes)}) ORDER BY id DESC LIMIT 1", tuple(hashes))
-        return rows[0] if rows else None
+        return rows[0] if rows and rows[0]["status"] == "ok" else None
 
     def assessment(self, assessment_id: int) -> sqlite3.Row | None:
         rows = self.execute("SELECT * FROM assessments WHERE id=?", (assessment_id,))

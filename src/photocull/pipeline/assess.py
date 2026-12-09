@@ -63,6 +63,7 @@ class RunSummary:
     done: int = 0
     cached: int = 0
     failed: int = 0
+    refused: int = 0  # answered "not a photograph": counted in done, no stars
     kept_rated: int = 0  # already rated by the user and answered: not reassessed
     calls: int = 0
     results: list[dict] = field(default_factory=list)
@@ -250,8 +251,13 @@ class _Run:
         if answer is None:
             result |= {"status": "failed", "error": "; ".join(errors)}
         else:
-            result |= {"status": "ok", "score": answer["score"], "stars": stars_for(answer["score"]),
+            # Not a photograph: refused, so no stars anywhere; score and reason kept for the record.
+            refused = answer["image_kind"] == "not_photograph"
+            result |= {"status": "refused" if refused else "ok", "score": answer["score"],
+                       "stars": None if refused else stars_for(answer["score"]),
                        "reason": answer["reason"], "uncertain": int(answer["uncertain"]),
+                       "image_kind": answer["image_kind"],
+                       "instruction_text": int(answer["instruction_text"]),
                        "detail_request": json.dumps(detail) if detail else None, "error": note}
         self.store.record_assessment(**result)
         self.log({"kind": "result", "time": _now(), "image_id": image_id,
@@ -310,8 +316,9 @@ def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id:
         else:
             result = run.assess(item, row, context)
         summary.results.append(result)
-        if result["status"] == "ok":
+        if result["status"] in ("ok", "refused"):
             summary.done += 1
+            summary.refused += result["status"] == "refused"
         else:
             summary.failed += 1
         if on_result:
