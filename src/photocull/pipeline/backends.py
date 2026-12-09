@@ -64,6 +64,9 @@ def load_key(key_file: Path) -> str:
 class Ollama:
     name = "ollama"
     zoom_default = False  # required zoom (assess require_detail "auto"): off for local models
+    # required zoom on: the closer look may lower the score but not raise it (assess
+    # ZOOM_LOWER_ONLY_POINTS); measured on Gemma, where rises after the zoom did not help
+    zoom_may_only_lower = True
 
     def __init__(self, model: str, url: str = OLLAMA_URL):
         self.model, self.url = model, url
@@ -110,6 +113,7 @@ class Ollama:
 class Gemini:
     name = "gemini"
     zoom_default = True  # required zoom (assess require_detail "auto"): on for Gemini
+    zoom_may_only_lower = False  # required zoom on: the answer after the closer look is final
 
     def __init__(self, model: str, key_file: Path):
         self.model = model

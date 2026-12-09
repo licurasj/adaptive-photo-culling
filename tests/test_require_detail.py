@@ -260,10 +260,13 @@ def test_a_first_look_logged_beside_final(store, frames, make):
     backend = make(script((72, AREA), (18, None)))
     summary = assess_frames(store, frames[:1], backend, require_detail="on")
     zoom = kinds(summary, "result")[0]["zoom"]
-    assert zoom == {"status": "done", "kept_answer": "zoom", "first_score": 72, "first_stars": 4,
-                    "first_reason": "reason 72", "first_uncertain": False,
-                    "asked_region": AREA["region"], "sent_region": AREA["region"],
-                    "shrunk": False, "widened": False, "final_score": 18, "final_reason": "reason 18"}
+    expected = {"status": "done", "kept_answer": "zoom", "first_score": 72, "first_stars": 4,
+                "first_reason": "reason 72", "first_uncertain": False,
+                "asked_region": AREA["region"], "sent_region": AREA["region"],
+                "shrunk": False, "widened": False, "final_score": 18, "final_reason": "reason 18"}
+    if make is FakeOllama:  # the lower-only rule's fields (72 -> 18 is lower by 20+: zoom kept)
+        expected |= {"lower_only": 20, "second_score": 18, "second_reason": "reason 18"}
+    assert zoom == expected
 
 
 def test_a_detail_answer_invalid_twice_keeps_first_look_marked_failed(store, frames, make):
@@ -335,7 +338,8 @@ def test_a_cli_prints_first_look_and_zoom_counts(tmp_path, monkeypatch, capsys):
     assert cli.main(args + ["--require-detail", "on"]) == 0
     out = capsys.readouterr().out
     assert "P0: 20 = 2 stars (2 calls) [first 70, zoom done] reason 20" in out
-    assert "\nzoom done 1, no area named 0, detail call failed 0, areas shrunk 0, areas widened 1\n" in out
+    assert ("\nzoom done 1, no area named 0, detail call failed 0, areas shrunk 0, areas widened 1, "
+            "first looks kept 0\n") in out  # Ollama: the lower-only rule's count
     monkeypatch.setattr(cli, "Ollama", lambda model: FakeOllama(script((70, None))))
     assert cli.main(args + ["--data", str(tmp_path / "d2")]) == 0  # auto on Ollama: off
     out = capsys.readouterr().out
@@ -414,7 +418,7 @@ def test_a_printed_lines_read_by_the_app_as_with_zoom_off(tmp_path, monkeypatch,
     assert app_summary.match(summary)["done"] == "4" and "zoom" not in summary
     assert app_summary.match(summary)["refused"] == "1"
     assert zoom_line == ("zoom done 1, no area named 1, detail call failed 1, areas shrunk 0, "
-                         "areas widened 0")
+                         "areas widened 0, first looks kept 0")  # Ollama: lower-only count
     assert app_reads(zoom_line) == (None, None) and len(lines) == 8
     # A reason with a line break and runs of spaces: the zoom-on line stays one line, read
     # like the zoom-off line, with the note after "(N calls)" and the reason collapsed.

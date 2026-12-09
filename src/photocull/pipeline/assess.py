@@ -8,6 +8,10 @@ larger, always goes through the same detail pass, and the answer after it is fin
 first-look answer is logged beside it. An area whose crop would be shorter than
 ZOOM_MIN_LONG_SIDE pixels is widened to that size first. "auto" turns it on for backends whose zoom_default is
 true (Gemini) and off for the others (Ollama). Off, every call is exactly as without it.
+On a backend whose zoom_may_only_lower is true (Ollama), the closer look may lower the score
+but not raise it: its answer is final only when its score is lower than the first look's by
+ZOOM_LOWER_ONLY_POINTS or more, otherwise the first-look answer stays final. Nothing sent
+changes; both answers are logged and the zoom record says which was kept.
 Every call is one JSONL line in the run's call log holding the full text sent (images
 replaced by size and SHA-256) and the raw response; a last line per photo records the result
 shown to the user. Keys and image bytes are never written.
@@ -70,6 +74,10 @@ REQUIRE_DETAIL_CHOICES = ("auto", "on", "off")
 # this on its long side is widened to it (same centre and shape), so the model does not judge
 # a few hundred pixels blown up. Part of the zoom-on cache key.
 ZOOM_MIN_LONG_SIDE = 1024
+# Required zoom on a backend with zoom_may_only_lower (Ollama) only: the answer after the closer
+# look replaces the first look only when its score is lower by this many points or more.
+# Part of that backend's zoom-on cache key.
+ZOOM_LOWER_ONLY_POINTS = 20
 
 
 class RateLimited(RuntimeError):
@@ -93,6 +101,8 @@ class RunSummary:
     zoom_failed: int = 0  # the detail call gave no valid answer: first-look answer kept
     zoom_shrunk: int = 0  # asked area larger than the limit: shrunk around its centre
     zoom_widened: int = 0  # asked area's crop under ZOOM_MIN_LONG_SIDE: widened to it
+    zoom_lower_only: bool = False  # the closer look may only lower the score (Ollama, zoom on)
+    zoom_kept_first: int = 0  # zoom done, but not lower by ZOOM_LOWER_ONLY_POINTS: first kept
 
 
 def _now() -> str:
@@ -115,6 +125,12 @@ def zoom_effective(choice: str, backend) -> bool:
     return choice == "on"
 
 
+def lower_only(backend, zoom: bool) -> bool:
+    """Whether the closer look may only lower the score: zoom on, on a backend whose
+    zoom_may_only_lower is true (Ollama; false for Gemini and any backend without it)."""
+    return zoom and bool(getattr(backend, "zoom_may_only_lower", False))
+
+
 def cache_key(source_hash: str, backend, settings: dict = PREVIEW_SETTINGS,
               memory_key: str = "", zoom: bool = False) -> str:
     parts = [source_hash, settings_key(settings), prompt_sha_for(zoom), backend.name,
@@ -123,6 +139,8 @@ def cache_key(source_hash: str, backend, settings: dict = PREVIEW_SETTINGS,
         parts.append(f"memory{memory_key}")
     if zoom:  # likewise: keys with the zoom off are unchanged
         parts.append(f"require_detail-min{ZOOM_MIN_LONG_SIDE}")
+    if lower_only(backend, zoom):  # Ollama zoom-on only: Gemini and zoom-off keys unchanged
+        parts.append(f"lower_only{ZOOM_LOWER_ONLY_POINTS}")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:20]
 
 
@@ -214,6 +232,7 @@ class _Run:
         self.store, self.backend, self.run_id, self.sleep = store, backend, run_id, sleep
         self.settings = settings
         self.zoom, self.prompt_sha = zoom, prompt_sha_for(zoom)
+        self.lower_only = lower_only(backend, zoom)
         self.kept_retry = False  # set by call(): the answer returned came from the retry
         self.first_valid = None  # set by call(): its first valid answer (with an area or not)
         store.log_dir.mkdir(parents=True, exist_ok=True)
@@ -334,7 +353,7 @@ class _Run:
                                                        SYSTEM_TEXT_ZOOM, require_area=True)
         else:
             reply, answer, errors, history = self.call(history, image_id, "first", preview)
-        first, first_from_retry = answer, self.kept_retry
+        first, first_reply, first_from_retry = answer, reply, self.kept_retry
         first_seen = self.first_valid  # differs from first only when no area came after a retry
         refused_first = answer is not None and answer["image_kind"] == "not_photograph"
         detail, note = None, None
@@ -371,8 +390,18 @@ class _Run:
                 answer, reply = answer2, reply2
         zoom = None
         if self.zoom and first is not None:
+            second, kept_first = answer, False
+            if (self.lower_only and not refused_first and detail is not None
+                    and second is not first
+                    and first["score"] - second["score"] < ZOOM_LOWER_ONLY_POINTS):
+                # zoom done, but not lower by ZOOM_LOWER_ONLY_POINTS: the first look stays final
+                answer, reply, kept_first = first, first_reply, True
             zoom = self._zoom_record(first, first_from_retry, refused_first, detail, answer,
-                                     first_seen)
+                                     first_seen, kept_first)
+            if self.lower_only:  # absent otherwise, so Gemini records stay as they were
+                zoom["lower_only"] = ZOOM_LOWER_ONLY_POINTS
+                if zoom["status"] == "done":
+                    zoom |= {"second_score": second["score"], "second_reason": second["reason"]}
             if zoom["status"] == "missing":
                 note = f"zoom missing: no area named; {zoom['kept_answer']} answer kept"
             elif zoom["status"] == "failed":
@@ -410,21 +439,23 @@ class _Run:
         return result
 
     @staticmethod
-    def _zoom_record(first, first_from_retry, refused_first, detail, final, first_seen) -> dict:
+    def _zoom_record(first, first_from_retry, refused_first, detail, final, first_seen,
+                     kept_first: bool = False) -> dict:
         """First look beside final answer. status: done (final answer after the crop), missing
         (no area named, even after the retry), failed (the detail call gave no valid answer),
         refused (first look "not_photograph": no zoom call, not counted as missing). When
-        missing, first_* is the original first look and kept_answer says which answer was kept."""
+        missing, first_* is the original first look and kept_answer says which answer was kept.
+        kept_first: the zoom was done but the first look stays final (lower-only rule)."""
         if refused_first:
             status = "refused"
         elif detail is None:
             status = "missing"
-        elif final is first:
+        elif final is first and not kept_first:
             status = "failed"
         else:
             status = "done"
-        kept = "zoom" if status == "done" else ("first look retry" if first_from_retry
-                                                 else "first look")
+        kept = ("zoom" if status == "done" and not kept_first
+                else ("first look retry" if first_from_retry else "first look"))
         if status == "missing" and first_seen is not None:
             first = first_seen
         return {"status": status, "kept_answer": kept, "first_score": first["score"],
@@ -446,13 +477,14 @@ def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id:
     next photo; it is asked again per photo, so rules saved during a run apply to later photos.
     settings: the model preview settings (the frames must be imported with the same).
     require_detail: the required zoom, "auto" (on for Gemini, off for Ollama), "on" or "off";
-    both the chosen and the effective value are in the run header."""
+    both the chosen and the effective value are in the run header, and, on Ollama with the zoom
+    on, the lower-only threshold (zoom_lower_only)."""
     run_id = run_id or (f"{backend.name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}-"
                         f"{uuid.uuid4().hex[:6]}")
     zoom = zoom_effective(require_detail, backend)
     run = _Run(store, backend, run_id, sleep, settings, zoom)
     prompt_sha = run.prompt_sha
-    summary = RunSummary(run_id, run.log_path, zoom_on=zoom)
+    summary = RunSummary(run_id, run.log_path, zoom_on=zoom, zoom_lower_only=run.lower_only)
     first = memory() if memory else MemoryContext()
     run.log({"kind": "run", "run_id": run_id, "time": _now(), "backend": backend.name,
              "model": backend.model, "settings": backend.settings, "prompt_sha": prompt_sha,
@@ -465,7 +497,9 @@ def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id:
                if first.mode == "compiled" else {})
             | {"require_detail": require_detail,
                "require_detail_effective": "on" if zoom else "off"}
-            | ({"zoom_system_text": SYSTEM_TEXT_ZOOM} if zoom else {}))
+            | ({"zoom_system_text": SYSTEM_TEXT_ZOOM} if zoom else {})
+            # Ollama zoom-on only, so Gemini and zoom-off headers stay as they were
+            | ({"zoom_lower_only": ZOOM_LOWER_ONLY_POINTS} if run.lower_only else {}))
     preview_key = settings_key(settings)
     for item in frames:
         kept = (store.ok_assessment(item.source_hash, backend.name, backend.model, preview_key,
@@ -507,6 +541,8 @@ def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id:
             summary.zoom_failed += zoom_info["status"] == "failed"
             summary.zoom_shrunk += zoom_info["shrunk"]
             summary.zoom_widened += zoom_info["widened"]
+            summary.zoom_kept_first += (zoom_info["status"] == "done"
+                                        and zoom_info["kept_answer"] != "zoom")
         if on_result:
             on_result(item, result)
     summary.calls = run.calls

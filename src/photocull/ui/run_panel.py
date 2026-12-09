@@ -71,7 +71,8 @@ COMPILED_MISSING = "Compiled memory (not compiled yet)"
 # label, --require-detail
 ZOOM_CHOICES = (("Auto zoom", "auto"), ("Zoom on", "on"), ("Zoom off", "off"))
 ZOOM_TIP = ("Zoom: the model names one area and sees it at higher resolution before its final "
-            "answer (about twice the calls and time).\nAuto zoom: on for Gemini, off for Gemma.")
+            "answer (about twice the calls and time).\nAuto zoom: on for Gemini, off for Gemma.\n"
+            "Zoom on with Gemma: the closer look can lower a score but not raise it.")
 NO_PRESET = "(none)"
 NEW_PRESET = "New preset…"
 
