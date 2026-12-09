@@ -12,7 +12,8 @@ model's own words, sent as written once validated. Notes and changes are never s
 - Input: the scope's corrections grouped per photo (folder and frame name, and the files of
   the frame recorded with each correction when it was made sharing a content hash: a RAW and
   its JPEG; a different photo saved later under the same name is another photo; older
-  corrections only on the same source hash; U11, K3; L3; see _photos_of), photos and corrections
+  corrections only on the same source hash, never through rows of another content; U11, K3;
+  L3; see _photos_of), photos and corrections
   in time order, each with the model's answer, the rating before and after, every wording of
   the reason (from the append-only history; trimmed, a wording equal to the one before it
   listed once), the rule's state, where the photographer said
@@ -328,16 +329,12 @@ def _photos_of(store: Store, rows: list[dict]) -> dict[int, int]:
     (correction_frames: every file of the frame then, a RAW and its JPEG together) share a
     content hash: a RAW rated before its JPEG appeared keeps its story, and a different photo
     saved later under the same name, or a file row changed since, does not join or split
-    them. Corrections made before the files were recorded are joined only when their source
-    hash is the same."""
+    them. Corrections made before the files were recorded are joined only on the same source
+    hash: with each other, and with a photo of recorded corrections only when every one of
+    those came from that same content (review 4, M1), so a chain through recorded rows never
+    puts an older correction with one of different content."""
     frames = {r["correction_id"]: set(json.loads(r["hashes"]))
               for r in store.execute("SELECT correction_id, hashes FROM correction_frames")}
-
-    def same_photo(a: dict, b: dict) -> bool:
-        if a["id"] in frames and b["id"] in frames:
-            return bool(frames[a["id"]] & frames[b["id"]])
-        return a["source_hash"] == b["source_hash"]
-
     first: dict[int, int] = {r["id"]: r["id"] for r in rows}
 
     def root(i: int) -> int:
@@ -345,15 +342,31 @@ def _photos_of(store: Store, rows: list[dict]) -> dict[int, int]:
             i = first[i]
         return i
 
+    def join(a: int, b: int) -> None:
+        ra, rb = root(a), root(b)
+        first[max(ra, rb)] = min(ra, rb)
+
     by_name: dict[tuple[str, str], list[dict]] = {}
     for row in sorted(rows, key=lambda r: r["id"]):
         by_name.setdefault((row["folder"], row["file"]), []).append(row)
     for group in by_name.values():
-        for i, a in enumerate(group):
-            for b in group[:i]:
-                if same_photo(a, b):
-                    ra, rb = root(a["id"]), root(b["id"])
-                    first[max(ra, rb)] = min(ra, rb)
+        recorded = [r for r in group if r["id"] in frames]
+        older = [r for r in group if r["id"] not in frames]
+        for i, a in enumerate(recorded):
+            for b in recorded[:i]:
+                if frames[a["id"]] & frames[b["id"]]:
+                    join(a["id"], b["id"])
+        for i, a in enumerate(older):
+            for b in older[:i]:
+                if a["source_hash"] == b["source_hash"]:
+                    join(a["id"], b["id"])
+        sources: dict[int, set[str]] = {}  # photo of recorded rows -> their source hashes
+        for r in recorded:
+            sources.setdefault(root(r["id"]), set()).add(r["source_hash"])
+        for a in older:
+            for photo, hashes in sources.items():
+                if hashes == {a["source_hash"]}:
+                    join(a["id"], photo)
     return {i: root(i) for i in first}
 
 

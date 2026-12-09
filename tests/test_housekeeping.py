@@ -1866,6 +1866,42 @@ def test_corrections_from_before_the_photo_record_join_only_on_the_same_content(
     assert _groups(store, folder) == [[ids[0], ids[1]], [ids[2]]]
 
 
+def _raw_correction(store, key, digest, stars, frame=None):
+    """A correction row as stored; frame None is a correction from before photo records."""
+    cid = store.execute(
+        "INSERT INTO corrections (created_at, source_hash, folder, file, user_stars) "
+        "VALUES (?,?,?,?,?) RETURNING id",
+        ("2026-12-07T10:00:00+00:00", digest, key, "IMG_3", stars))[0]["id"]
+    if frame is not None:
+        store.execute("INSERT INTO correction_frames (correction_id, hashes) VALUES (?, ?)",
+                      (cid, json.dumps(frame)))
+    return cid
+
+
+def test_older_corrections_of_two_contents_are_not_joined_through_newer_ones(store, tmp_path):
+    """L3 (review 4, M1): older corrections of the RAW and of the JPEG, then newer ones of each
+    recording the frame's two files. The newer two are one photo; neither older one joins a
+    photo whose corrections came from another content, so the older two stay apart."""
+    key = memory.folder_key(tmp_path / "shoot")
+    raw_hash, jpeg_hash = "r" * 64, "j" * 64
+    old_raw = _raw_correction(store, key, raw_hash, 2)
+    old_jpeg = _raw_correction(store, key, jpeg_hash, 3)
+    new_raw = _raw_correction(store, key, raw_hash, 4, [raw_hash, jpeg_hash])
+    new_jpeg = _raw_correction(store, key, jpeg_hash, 5, [jpeg_hash, raw_hash])
+    assert _groups(store, tmp_path / "shoot") == [[old_raw], [old_jpeg], [new_raw, new_jpeg]]
+
+
+def test_an_older_correction_joins_newer_ones_of_the_same_content_only(store, tmp_path):
+    """L3: an older correction joins a newer photo whose corrections all came from its
+    content; the other content's older correction stays apart."""
+    key = memory.folder_key(tmp_path / "shoot")
+    raw_hash, jpeg_hash = "r" * 64, "j" * 64
+    old_raw = _raw_correction(store, key, raw_hash, 2)
+    old_jpeg = _raw_correction(store, key, jpeg_hash, 3)
+    new_raw = _raw_correction(store, key, raw_hash, 4, [raw_hash])
+    assert _groups(store, tmp_path / "shoot") == [[old_raw, new_raw], [old_jpeg]]
+
+
 def test_a_correction_records_its_photos_files_and_nothing_else_changes(store, folder):
     """L3: the photo's files are recorded in their own table when the correction is made;
     the correction row and its memory-write record are as before (plain memory unchanged)."""

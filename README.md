@@ -133,8 +133,8 @@ newer compile or restore, also a restore back to the version it started from, or
 switched off or added) is kept as superseded: never active, not restorable; compile again. Each
 new correction records the files of its photo at that moment, and corrections are grouped per
 photo by those files, so a different photo saved later under the same name is another photo and
-a RAW and its JPEG stay one; corrections made before this record are grouped only when their
-file contents are the same. Calls are logged in `memory-log/housekeeping-calls.jsonl`. Nothing
+a RAW and its JPEG stay one; corrections made before this record are grouped only with
+corrections of the same file contents. Calls are logged in `memory-log/housekeeping-calls.jsonl`. Nothing
 runs on its own and the viewer does not use it; `--memory on` (the default) still sends the raw
 rules. In `--memory compiled`, a folder with no version of its own is rated with its preset's
 active version only (its own rules stay empty); the run log and each answer record the versions
