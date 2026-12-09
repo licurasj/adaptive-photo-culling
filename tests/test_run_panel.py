@@ -386,6 +386,28 @@ def test_row_15_unknown_result_kind_counts_as_a_finished_photo(app, tmp_path, ch
     close(window)
 
 
+def test_row_15_refused_photo_from_the_real_command_line(app, tmp_path, child, ollama):
+    """The real command line refuses a photo answered as not a photograph: its line and the
+    summary's "(1 refused: ...)" part are read as a finished photo, not a failure."""
+    window = open_window(make_photos(tmp_path / "shoot", 3))
+    panel = window.run_panel
+    shown = []
+    window.statusBar().messageChanged.connect(shown.append)
+    child(score=70, not_photograph=[1])
+    run_to_end(window)
+    refused = [t for t in shown if ": refused: not a photograph (score 70, 1 calls)" in t]
+    assert len(refused) == 1 and refused[0].startswith("Rating 2 of 3 · DSC_0001: refused")
+    assert panel.rated_lines == 3
+    assert panel.summary == {"done": 3, "cached": 0, "failed": 0, "kept": 0}
+    assert status(window) == "Done: 3 rated, 0 failed"
+    statuses = [r["status"] for r in window.store.execute(
+        "SELECT status FROM assessments ORDER BY id")]
+    assert sorted(statuses) == ["ok", "ok", "refused"]
+    assert window.model.suggestions.get("DSC_0001", 0) == 0  # no model stars for it
+    assert window.model.suggestions.get("DSC_0000", 0) > 0
+    close(window)
+
+
 def test_row_16_folder_already_rated(app, tmp_path, child, ollama):
     window = open_window(make_photos(tmp_path / "shoot", 3))
     run_to_end(window)

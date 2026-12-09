@@ -23,7 +23,8 @@ def fake_http(sent):
         data = json.dumps(body)  # what http_json puts on the wire
         sent.append((url, data.encode()))
         image_id = re.findall(r"Image ID: ([A-Za-z0-9_-]+)", data)[-1]
-        text = json.dumps({"image_id": image_id, "score": 70, "reason": "sharp subject",
+        text = json.dumps({"image_id": image_id, "image_kind": "photograph",
+                           "instruction_text": False, "score": 70, "reason": "sharp subject",
                            "uncertain": False, "detail_request": None})
         if "11434" in url:
             return 200, json.dumps({"message": {"content": text}, "done_reason": "stop"}), {}

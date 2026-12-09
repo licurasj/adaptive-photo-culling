@@ -89,7 +89,8 @@ _PHOTO_FAILED = re.compile(r"^(?P<stem>.+?): FAILED\b")
 # window does not know (a later result status); it is shown as printed, never as an error.
 _PHOTO_OTHER = re.compile(r"^(?P<stem>[^:]+): \S")
 _RATE_LIMIT_LINE = "stopped: "  # the command line's rate-limit line, not a photo
-_SUMMARY = re.compile(r"^run \S+: (?P<done>\d+) assessed, (?P<cached>\d+) already done, "
+_SUMMARY = re.compile(r"^run \S+: (?P<done>\d+) assessed(?: \([^)]*\))?, "
+                      r"(?P<cached>\d+) already done, "
                       r"(?P<failed>\d+) failed, (?P<kept>\d+) rated by you \(kept\)")
 _NEW_VERSION = re.compile(r"^version #(?P<id>\d+) active for ")
 _QUOTED = re.compile(r"'(?:[^'\\]|\\.)*'")  # a Python repr of a string, as the command prints

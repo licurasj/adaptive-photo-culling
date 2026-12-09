@@ -4,10 +4,12 @@ variable PHOTOCULL_TEST_CHILD (JSON):
 
     {"script": [["out", text], ["err", text], ["sleep", seconds], ["exit", code]]}
         prints the lines and exits, without running anything
-    {"score": 70, "delay": 0.5, "fail_first": false, "hang_after": 1, "compile_answer": "..."}
+    {"score": 70, "delay": 0.5, "fail_first": false, "hang_after": 1, "not_photograph": [1],
+     "compile_answer": "..."}
         runs the real command line with the model's HTTP call replaced: photo calls answer
         with the score after the delay (the first photo's answers are invalid with
-        fail_first; with hang_after N, the calls for photos after the Nth never answer, so a
+        fail_first; the photos at the positions in not_photograph are answered as not a
+        photograph, so the command line refuses them; with hang_after N, the calls for photos after the Nth never answer, so a
         test can stop the run with exactly N photos finished); compile calls answer with
         compile_answer
     "record": path   (either form) writes [MODULE, *ARGS] to that file as JSON first
@@ -54,7 +56,10 @@ def fake_http(url, body, headers, timeout=300):
         if spec.get("fail_first") and image_id == seen[0]:
             answer = "not an answer"
         else:
-            answer = json.dumps({"image_id": image_id, "score": spec.get("score", 70),
+            kind = ("not_photograph" if seen.index(image_id) in spec.get("not_photograph", [])
+                    else "photograph")
+            answer = json.dumps({"image_id": image_id, "image_kind": kind,
+                                 "instruction_text": False, "score": spec.get("score", 70),
                                  "reason": "sharp subject", "uncertain": False,
                                  "detail_request": None})
     if "11434" in url:
