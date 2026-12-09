@@ -78,6 +78,9 @@ ZOOM_MIN_LONG_SIDE = 1024
 # look replaces the first look only when its score is lower by this many points or more.
 # Part of that backend's zoom-on cache key.
 ZOOM_LOWER_ONLY_POINTS = 20
+# Reading the full-size source for a crop failed (file moved, removed or unreadable since the
+# first look): that photo takes the "detail call failed" path and the run goes on.
+CROP_ERRORS = (OSError, ValueError)
 
 
 class RateLimited(RuntimeError):
@@ -142,6 +145,11 @@ def cache_key(source_hash: str, backend, settings: dict = PREVIEW_SETTINGS,
     if lower_only(backend, zoom):  # Ollama zoom-on only: Gemini and zoom-off keys unchanged
         parts.append(f"lower_only{ZOOM_LOWER_ONLY_POINTS}")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:20]
+
+
+def _memory_key(row) -> str:
+    """The memory part of the cache key a stored answer was made with ("" without memory)."""
+    return json.loads(row["memory"] or "{}").get("key", "")
 
 
 def detail_skip_reason(detail: dict) -> str | None:
@@ -356,7 +364,7 @@ class _Run:
         first, first_reply, first_from_retry = answer, reply, self.kept_retry
         first_seen = self.first_valid  # differs from first only when no area came after a retry
         refused_first = answer is not None and answer["image_kind"] == "not_photograph"
-        detail, note = None, None
+        detail, note, crop_error = None, None, None
         if answer and answer.get("detail_request"):
             detail = dict(answer["detail_request"])
             if self.zoom and refused_first:
@@ -366,7 +374,10 @@ class _Run:
                 sent = shrink_region(asked)
                 shrunk = sent != asked
                 if not shrunk:
-                    sent = widen_region(asked, source_size(item.frame))
+                    try:
+                        sent = widen_region(asked, source_size(item.frame))
+                    except CROP_ERRORS as exc:
+                        crop_error = type(exc).__name__
                 detail |= {"asked_region": asked, "sent_region": sent, "shrunk": shrunk,
                            "widened": not shrunk and sent != asked}
             else:
@@ -375,7 +386,15 @@ class _Run:
                     detail["not_sent"] = skip
         if detail and not detail.get("not_sent"):
             region = detail.get("sent_region", detail["region"])
-            crop = prepare_crop(item.frame, region_fractions(region), self.settings)
+            if crop_error is None:
+                try:
+                    crop = prepare_crop(item.frame, region_fractions(region), self.settings)
+                except CROP_ERRORS as exc:
+                    crop_error = type(exc).__name__
+        if detail and not detail.get("not_sent") and crop_error:
+            detail["crop_error"] = crop_error
+            note = f"detail call failed (crop not made: {crop_error}); first answer kept"
+        elif detail and not detail.get("not_sent"):
             detail["crop"] = {"size": [crop.width, crop.height], "bytes": len(crop.jpeg),
                               "sha256": hashlib.sha256(crop.jpeg).hexdigest()}
             history = self.backend.add_turn(history, reply.answer, DETAIL_TEXT,
@@ -396,6 +415,7 @@ class _Run:
                     and first["score"] - second["score"] < ZOOM_LOWER_ONLY_POINTS):
                 # zoom done, but not lower by ZOOM_LOWER_ONLY_POINTS: the first look stays final
                 answer, reply, kept_first = first, first_reply, True
+                note = None  # the second answer (and any request in it) is not the one kept
             zoom = self._zoom_record(first, first_from_retry, refused_first, detail, answer,
                                      first_seen, kept_first)
             if self.lower_only:  # absent otherwise, so Gemini records stay as they were
@@ -502,11 +522,16 @@ def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id:
             | ({"zoom_lower_only": ZOOM_LOWER_ONLY_POINTS} if run.lower_only else {}))
     preview_key = settings_key(settings)
     for item in frames:
-        kept = (store.ok_assessment(item.source_hash, backend.name, backend.model, preview_key,
-                                    prompt_sha)
-                if item.rating != 0 else None)
+        # A rated photo keeps an answer made with the same settings as this run (the cache key
+        # with that answer's own memory, so a change of memory alone does not reassess it).
+        kept = next((row for row in store.ok_assessments(item.source_hash, backend.name,
+                                                         backend.model, preview_key, prompt_sha)
+                     if row["cache_key"] == cache_key(item.source_hash, backend, settings,
+                                                      _memory_key(row), zoom)), None
+                    ) if item.rating != 0 else None
         if kept is not None:
             summary.kept_rated += 1  # reviewed: its answer and rating are left alone
+            store.make_current(kept["id"])  # shown again if another setting's answer is newer
             run.log_skipped(item, "kept_rated", kept["id"])
             continue
         context = memory() if memory else MemoryContext()
@@ -514,6 +539,7 @@ def assess_frames(store: Store, frames: list[ImportedFrame], backend, *, run_id:
         cached = store.assessment_for_cache_key(key)
         if cached is not None:
             summary.cached += 1
+            store.make_current(cached["id"])  # shown again if another setting's answer is newer
             run.log_skipped(item, "cached", cached["id"])
             continue
         row = store.preview(item.source_hash, preview_key)

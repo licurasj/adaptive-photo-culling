@@ -442,15 +442,26 @@ class Store:
         rows = self.execute("SELECT * FROM assessments WHERE id=?", (assessment_id,))
         return rows[0] if rows else None
 
-    def ok_assessment(self, source_hash: str, backend: str, model: str,
-                      preview_key: str, prompt_sha: str) -> sqlite3.Row | None:
-        """Latest successful answer for this file from this backend, model, preview size and
-        prompt version (under any prompt memory), or None."""
-        rows = self.execute(
+    def ok_assessments(self, source_hash: str, backend: str, model: str,
+                       preview_key: str, prompt_sha: str) -> list[sqlite3.Row]:
+        """Successful answers for this file from this backend, model, preview size and prompt
+        version (under any prompt memory), newest first."""
+        return self.execute(
             "SELECT * FROM assessments WHERE source_hash=? AND status='ok' AND backend=? AND "
-            "model=? AND preview_key=? AND prompt_sha=? ORDER BY id DESC LIMIT 1",
+            "model=? AND preview_key=? AND prompt_sha=? ORDER BY id DESC",
             (source_hash, backend, model, preview_key, prompt_sha))
-        return rows[0] if rows else None
+
+    def make_current(self, assessment_id: int) -> int:
+        """Make a stored answer the file's current one (the newest, which the window shows):
+        unchanged when it already is, else stored again as a copy with a new id and time and
+        calls 0 (served from the cache, not a new call). Returns the id of the current row."""
+        row = self.assessment(assessment_id)
+        latest = self.latest_assessment([row["source_hash"]])
+        if latest["id"] == assessment_id:
+            return assessment_id
+        fields = dict(row) | {"created_at": now(), "calls": 0}
+        del fields["id"]
+        return self.record_assessment(**fields)
 
     # ---- presets ----
     def set_preset(self, name: str, text: str) -> None:
