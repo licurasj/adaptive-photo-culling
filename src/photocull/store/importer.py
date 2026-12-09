@@ -30,7 +30,7 @@ class ImportedFrame:
     hashes: dict[str, str]  # file name -> content hash
     source_hash: str  # hash of the file the model preview is made from
     preview_path: Path | None
-    rating: int  # the user's: the app's own rating (any file of the frame), else the file's
+    rating: int  # the user's, as this folder's files say (what the window shows)
     error: str | None = None  # why a preview could not be made
 
     @property
@@ -97,9 +97,7 @@ def import_folder(store: Store, folder: Path, make_previews: bool = True,
         # repair files that another program or a stale copy changed.
         if known is None or (known["origin"] == "file" and known["rating"] != rating):
             store.record_rating(source_hash, rating, "file")
-        order = [source_hash] + [h for h in hashes.values() if h != source_hash]
-        app = store.app_rating(order)
-        item = ImportedFrame(frame, hashes, source_hash, None, rating if app is None else app)
+        item = ImportedFrame(frame, hashes, source_hash, None, rating)
         if make_previews:
             try:
                 item.preview_path, made = ensure_preview(store, frame, source_hash, settings)
