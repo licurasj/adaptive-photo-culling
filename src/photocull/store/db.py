@@ -453,13 +453,13 @@ class Store:
 
     def make_current(self, assessment_id: int) -> int:
         """Make a stored answer the file's current one (the newest, which the window shows):
-        unchanged when it already is, else stored again as a copy with a new id and time.
-        Returns the id of the current row."""
+        unchanged when it already is, else stored again as a copy with a new id and time and
+        calls 0 (served from the cache, not a new call). Returns the id of the current row."""
         row = self.assessment(assessment_id)
         latest = self.latest_assessment([row["source_hash"]])
         if latest["id"] == assessment_id:
             return assessment_id
-        fields = dict(row) | {"created_at": now()}
+        fields = dict(row) | {"created_at": now(), "calls": 0}
         del fields["id"]
         return self.record_assessment(**fields)
 

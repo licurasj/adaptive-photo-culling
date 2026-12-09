@@ -75,6 +75,7 @@ def test_1_earlier_setting_is_current_again_after_cache_hit(store, frames, secon
     assert {k: latest[k] for k in SAME} == {k: original[k] for k in SAME}
     assert latest["score"] == 41 and ok["stars"] == original["stars"]
     assert len(rows(store, item[0])) == count + 1  # one copy made current
+    assert latest["calls"] == 0  # served from the cache: no call counted again
 
     for _ in range(3):  # repeated re-runs: no further rows
         assess_frames(store, item, FakeGemini(script((99, None))), require_detail="off")
