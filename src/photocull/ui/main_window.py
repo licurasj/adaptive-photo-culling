@@ -62,6 +62,7 @@ from photocull.imaging.preview import PreviewError, raw_preview
 from photocull.memory import rules as memory
 from photocull.metadata.exif import capture_time
 from photocull.metadata.ratings import RatingInfo, read_rating, write_rating
+from photocull.pipeline.prompt import answer_warnings
 from photocull.store.db import Store
 from photocull.store.importer import file_hash
 from photocull.ui import theme
@@ -217,6 +218,9 @@ def model_view_text(answer: dict | None) -> str:
     if answer is None:
         return "Model: not assessed"
     who = f"Model ({answer['model']})"
+    reason = (answer.get("reason") or "").replace("&", "&amp;").replace("<", "&lt;")
+    if answer["status"] == "refused":
+        return f"{who}: Not a photograph<br>{reason}"
     if answer["status"] != "ok":
         return f"{who}: no answer · {answer.get('error') or 'failed'}"
     flags = []
@@ -228,10 +232,10 @@ def model_view_text(answer: dict | None) -> str:
         flags.append("from RAW preview")
     if answer.get("error"):
         flags.append(answer["error"])
+    flags += answer_warnings(answer)
     head = f"{who}: {'★' * answer['stars']} · {answer['score']}/100"
     if flags:
         head += " · " + " · ".join(flags)
-    reason = (answer.get("reason") or "").replace("&", "&amp;").replace("<", "&lt;")
     return f"{head}<br>{reason}"
 
 

@@ -470,7 +470,7 @@ def test_database_refuses_changes_to_the_history(store, folder):
 
 def test_baseline_prompt_is_fixed():
     """Review C-n1: fixed literals, not the live constants, so a change cannot pass unseen."""
-    assert PROMPT_SHA == "6999cf56d054a3d0"
+    assert PROMPT_SHA == "52840767da43fbfb"
     assert user_text("img-0000000000") == (
         "Criteria:\n"
         "1. Technical: focus on the main subject, exposure, motion blur that was not intended.\n"
@@ -926,8 +926,10 @@ def test_stores_of_every_earlier_version_open_and_keep_their_history(tmp_path, f
     conn.close()
     for _ in range(2):  # opened, then reopened
         store = Store(data)
-        assert store.execute("PRAGMA user_version")[0][0] == 4
+        assert store.execute("PRAGMA user_version")[0][0] == 5
         assert "previous_stars" in {r[1] for r in store.execute("PRAGMA table_info(corrections)")}
+        assert {"image_kind", "instruction_text"} <= {
+            r[1] for r in store.execute("PRAGMA table_info(assessments)")}
         store.close()
     store = Store(data)
     expected = [] if version == 1 else ["too dark"]

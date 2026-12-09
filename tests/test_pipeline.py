@@ -36,7 +36,8 @@ def image_id_of(body):
 def ok(score=70, **extra):
     def answer(body, n):
         fields = {"image_id": image_id_of(body), "score": score, "reason": "sharp subject",
-                  "uncertain": False, "detail_request": None}
+                  "uncertain": False, "detail_request": None, "image_kind": "photograph",
+                  "instruction_text": False}
         return 200, json.dumps(fields | extra)
     return answer
 
@@ -93,7 +94,9 @@ def test_invalid_twice_is_failed_not_invented(store, frames):
 
 def test_wrong_image_id_is_invalid():
     obj, errors = validate(json.dumps({"image_id": "img-x", "score": 50, "reason": "r",
-                                       "uncertain": False, "detail_request": None}), "img-y")
+                                       "uncertain": False, "detail_request": None,
+                                       "image_kind": "photograph", "instruction_text": False}),
+                            "img-y")
     assert obj is None and "image_id" in errors[0]
 
 
@@ -106,12 +109,13 @@ def test_wrong_image_id_is_invalid():
 ])
 def test_detail_request_null_or_0_to_1000_box(detail, ok_):
     answer = {"image_id": "img-a", "score": 50, "reason": "r", "uncertain": False,
-              "detail_request": detail}
+              "detail_request": detail, "image_kind": "photograph", "instruction_text": False}
     assert (validate(json.dumps(answer), "img-a")[0] is not None) == ok_
 
 
 def test_missing_detail_request_is_invalid():
-    answer = {"image_id": "img-a", "score": 50, "reason": "r", "uncertain": False}
+    answer = {"image_id": "img-a", "score": 50, "reason": "r", "uncertain": False,
+              "image_kind": "photograph", "instruction_text": False}
     obj, errors = validate(json.dumps(answer), "img-a")
     assert obj is None and "use null" in errors[0]
 
